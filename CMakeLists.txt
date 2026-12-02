@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.16)   # Qt 6 needs 3.16+
 
 # The version shown in the window title -- change it here only
-project(HDHomeRun-QUI VERSION 0.1.0 LANGUAGES C CXX)
+project(HDHomeRun-QUI VERSION 0.2.0 LANGUAGES C CXX)
 
 set(CMAKE_AUTOUIC ON)
 set(CMAKE_AUTOMOC ON)
