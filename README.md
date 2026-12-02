@@ -4,7 +4,7 @@
 
 HDHomeRun Config QUI is a graphical (Qt) version of the HDHomeRun TUI, for looking at and capturing TV signals from SiliconDust HDHomeRun tuners, with particular attention to ATSC 3.0. It was written with the help of Google Gemini and Anthropic Claude.
 
-It runs on Linux, and Windows builds (7 and newer) are in testing. It should build on other systems that have Qt (6, or 5.15) and libhdhomerun.
+It runs on Linux and Windows (7 and newer), and should build on other systems that have Qt (6, or 5.15) and libhdhomerun.
 
 ## Features
 
