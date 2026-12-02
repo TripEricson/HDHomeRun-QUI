@@ -29,9 +29,32 @@
 #include <QLocale>
 #include <QTranslator>
 
+// A static Qt 5 build (as made by MXE for Windows) has to name the plugins it
+// links in: the Windows platform plugin, and the native Windows style.
+#ifdef QUI_STATIC_QT5
+#include <QtPlugin>
+Q_IMPORT_PLUGIN(QWindowsIntegrationPlugin)
+#ifdef QUI_IMPORT_VISTA_STYLE
+Q_IMPORT_PLUGIN(QWindowsVistaStylePlugin)
+#endif
+#endif
+
 int main(int argc, char *argv[])
 {
+#if QT_VERSION < QT_VERSION_CHECK(6, 0, 0)
+    // Qt 6 scales for high-DPI screens by itself; Qt 5 has to be asked,
+    // before the QApplication is created.
+    QApplication::setAttribute(Qt::AA_EnableHighDpiScaling);
+    QApplication::setAttribute(Qt::AA_UseHighDpiPixmaps);
+#endif
     QApplication a(argc, argv);
+#ifdef _WIN32
+    // libhdhomerun talks to the network through Winsock directly, and on
+    // Windows each program has to start Winsock itself (hdhomerun_config does
+    // the same). Without this, discovery silently finds nothing.
+    WSADATA wsa_data;
+    WSAStartup(MAKEWORD(2, 2), &wsa_data);
+#endif
     QApplication::setApplicationName("HDHomeRun Config QUI");
     QApplication::setApplicationVersion(QUI_VERSION);
 

@@ -1,10 +1,10 @@
 # HDHomeRun Config QUI
 
-**Version 0.1**
+**Version 0.1.0**
 
 HDHomeRun Config QUI is a graphical (Qt) version of the HDHomeRun TUI, for looking at and capturing TV signals from SiliconDust HDHomeRun tuners, with particular attention to ATSC 3.0. It was written with the help of Google Gemini and Anthropic Claude.
 
-It runs on Linux, and should build on other systems that have Qt 6 and libhdhomerun.
+It runs on Linux, and Windows builds (7 and newer) are in testing. It should build on other systems that have Qt (6, or 5.15) and libhdhomerun.
 
 ## Features
 
@@ -40,7 +40,7 @@ It runs on Linux, and should build on other systems that have Qt 6 and libhdhome
 
 ## Building
 
-You need CMake 3.16 or newer, a C/C++ compiler, Qt 6 (Widgets and Network), and libhdhomerun. VLC is needed only for **View**.
+You need CMake 3.16 or newer, a C/C++ compiler, Qt 6 or Qt 5.15 (Widgets and Network), and libhdhomerun. VLC is needed only for **View**.
 
 On Ubuntu or Debian:
 
@@ -68,9 +68,39 @@ cmake --build build -j"$(nproc)"
 ./build/HDHomeRun-QUI
 ```
 
+If both Qt 6 and Qt 5 are installed, Qt 6 is used. To build with Qt 5.15 instead (`sudo apt install qtbase5-dev`), add `-DQUI_QT_VERSION=5` to the first `cmake` command.
+
+## Building for Windows (7 and newer)
+
+Windows builds use Qt 5.15, the last Qt that runs on Windows 7, and are cross-compiled on Linux with [MXE](https://mxe.cc). MXE builds a static Qt, so the result is a single `HDHomeRun-QUI.exe` with nothing else to install.
+
+**1. Set up MXE (once).** Install the packages listed in MXE's [requirements](https://mxe.cc/#requirements) for your distribution, then:
+
+```bash
+git clone https://github.com/mxe/mxe.git ~/mxe
+cd ~/mxe
+make MXE_TARGETS=x86_64-w64-mingw32.static cmake qtbase -j"$(nproc)" JOBS="$(nproc)"
+```
+
+This downloads and builds Qt and its dependencies, and takes a few hours the first time. For 32-bit Windows, use `i686-w64-mingw32.static` here and below.
+
+**2. Build.** libhdhomerun has to be cloned into the project folder (see above). Then, from the project folder:
+
+```bash
+export PATH="$HOME/mxe/usr/bin:$PATH"
+x86_64-w64-mingw32.static-cmake -S . -B build-win
+cmake --build build-win -j"$(nproc)"
+```
+
+The program is `build-win/HDHomeRun-QUI.exe`.
+
+**On Windows:**
+- The first scan, View or capture makes Windows Firewall ask whether to allow the program on the network. Allow it on private networks, or it won't find tuners or receive video.
+- **View** looks for VLC in its usual install folder. If it isn't there, you'll be asked where `vlc.exe` is, once.
+
 ## Settings
 
-The save folder and remembered IP addresses are stored with Qt's settings, in `~/.config/HDHomeRunQUI/Config.conf` on Linux.
+The save folder, remembered IP addresses and VLC location are stored with Qt's settings: in `~/.config/HDHomeRunQUI/Config.conf` on Linux, and in the registry under `HKEY_CURRENT_USER\Software\HDHomeRunQUI\Config` on Windows.
 
 ## Credits
 

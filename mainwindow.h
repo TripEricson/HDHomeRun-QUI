@@ -22,6 +22,17 @@
 #ifndef MAINWINDOW_H
 #define MAINWINDOW_H
 
+#ifdef _WIN32
+// Windows: the networking headers must come before anything that might pull
+// in <windows.h> (which would otherwise drag in the old winsock.h), and
+// outside the extern "C" block below. CMake also defines WIN32_LEAN_AND_MEAN
+// and NOMINMAX (so windows.h's min/max macros don't break qMin/std::min).
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <wspiapi.h>   // contains C++ templates; must not first appear inside extern "C"
+#endif
+
 #include <QMainWindow>
 #include <QListWidgetItem>
 #include <QTimer>
@@ -232,6 +243,7 @@ private:
     bool is_saving;
     bool save_is_atsc3;   // which path a save (and its auto-restarts) uses
     int save_attempts;
+    qint64 plp_user_change_ms = 0;   // when a PLP tick box was last changed by hand
     int plp_lock_checks = 0;   // 3.0 save: checks so far waiting for PLPs to lock
     QString current_save_filename;
     QString save_directory;
@@ -326,5 +338,9 @@ private:
 
     QString get_local_ip_address();
     int get_free_port();
+
+    // VLC: on PATH, in its usual install folder, or wherever you pointed us last time
+    QString find_vlc();
+    static QString find_hdhomerun_config();   // for Scan's fallback; empty if not installed
 };
 #endif // MAINWINDOW_H

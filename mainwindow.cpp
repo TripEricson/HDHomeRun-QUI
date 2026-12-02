@@ -34,6 +34,10 @@
 #include <QUrl>
 #include <QShortcut>
 #include <QMenu>
+#include <QSettings>
+#include <QDir>
+#include <QFileDialog>
+#include <QStandardPaths>
 #include <cerrno>
 #include <climits>
 #include <cstring>
@@ -120,7 +124,12 @@ void SaveWorker::process() {
         return;
     }
 
+#ifdef _WIN32
+    // Windows: open by UTF-16 name, so folders with non-English names work
+    FILE *f = _wfopen(reinterpret_cast<const wchar_t *>(file_name.utf16()), L"wb");
+#else
     FILE *f = fopen(QFile::encodeName(file_name).constData(), "wb");
+#endif
     if (!f) {
         hdhomerun_device_stream_stop(device);
         hdhomerun_device_destroy(device);
@@ -1380,11 +1389,16 @@ QList<MainWindow::FoundDevice> MainWindow::discover_all_devices(const QStringLis
         hdhomerun_discover_destroy(ds);
     }
 
-    // Fallback kept just in case, but discovery above should suffice
-    if (found.isEmpty()) {
-        qDebug() << "Library scan failed/empty. Trying 'hdhomerun_config discover'...";
+    // Fallback kept just in case, but discovery above should suffice.
+    // Only if hdhomerun_config is installed (on Windows it usually isn't on PATH).
+    QString hdhr_config = found.isEmpty() ? find_hdhomerun_config() : QString();
+    if (found.isEmpty() && hdhr_config.isEmpty()) {
+        qDebug() << "Library scan found nothing, and hdhomerun_config isn't installed for the fallback.";
+    }
+    if (found.isEmpty() && !hdhr_config.isEmpty()) {
+        qDebug() << "Library scan failed/empty. Trying" << hdhr_config << "discover...";
         QProcess discoverProc;
-        discoverProc.start("hdhomerun_config", QStringList() << "discover");
+        discoverProc.start(hdhr_config, QStringList() << "discover");
         discoverProc.waitForFinished(5000);   // off the GUI thread now, so it can take its time
 
         QString output = discoverProc.readAllStandardOutput();
@@ -1776,6 +1790,7 @@ void MainWindow::on_PLPList_itemChanged(QListWidgetItem *item)
 {
     Q_UNUSED(item);   // we rebuild the PLP selection from the whole list
     if (!active_device) return;
+    plp_user_change_ms = QDateTime::currentMSecsSinceEpoch();   // see update_plp_ui()
     if (last_plp_freq.isEmpty()) return;
 
     QStringList selected_plps;
@@ -1831,6 +1846,21 @@ void MainWindow::update_plp_ui(const TunerSnapshot &snap)
         for (const QString &p : plp_parts) active_plps.append(p.toInt());
     }
 
+    // A PLP is ticked if the tuner is decoding it (lock=1) -- e.g. one it
+    // picked up for a program you chose to view -- or if the channel names it
+    // (so one you just ticked stays ticked while it locks). For a few seconds
+    // after you change a tick box, only your selection counts: until the
+    // retune takes effect the tuner still reports the old PLPs as locked,
+    // and an unticked box would briefly tick itself again.
+    const bool recent_user_change =
+        QDateTime::currentMSecsSinceEpoch() - plp_user_change_ms < 3000;
+    auto should_check = [&](int plp_id, const QString &line) {
+        bool selected = specific_selection && active_plps.contains(plp_id);
+        bool locked = line.contains("lock=1");
+        if (recent_user_change && specific_selection) return selected;
+        return selected || locked;
+    };
+
     if (current_freq != last_plp_freq) {
         ui->PLPList->clear();
         last_plp_freq = current_freq;
@@ -1851,13 +1881,7 @@ void MainWindow::update_plp_ui(const TunerSnapshot &snap)
                     if (trimmed.contains("lock=1")) item->setForeground(kGoodColor);
                     else if (trimmed.contains("lock=0")) item->setForeground(kBadColor);
 
-                    bool should_check = false;
-                    if (specific_selection) {
-                        should_check = active_plps.contains(plp_id);
-                    } else {
-                        should_check = trimmed.contains("lock=1");
-                    }
-                    item->setCheckState(should_check ? Qt::Checked : Qt::Unchecked);
+                    item->setCheckState(should_check(plp_id, trimmed) ? Qt::Checked : Qt::Unchecked);
                 }
             }
         }
@@ -1884,14 +1908,10 @@ void MainWindow::update_plp_ui(const TunerSnapshot &snap)
                 else if (new_text.contains("lock=0")) item->setForeground(kBadColor);
                 else item->setData(Qt::ForegroundRole, QVariant());
 
-                if (!specific_selection) {
-                    bool should_be_checked = new_text.contains("lock=1");
-                    if (should_be_checked && item->checkState() == Qt::Unchecked) {
-                        item->setCheckState(Qt::Checked);
-                    } else if (!should_be_checked && item->checkState() == Qt::Checked) {
-                        item->setCheckState(Qt::Unchecked);
-                    }
-                }
+                // Signals are blocked, so this only updates the display; it
+                // doesn't send a new PLP selection to the tuner.
+                Qt::CheckState want = should_check(id, new_text) ? Qt::Checked : Qt::Unchecked;
+                if (item->checkState() != want) item->setCheckState(want);
             }
         }
     }
@@ -1914,9 +1934,71 @@ QString MainWindow::get_local_ip_address() {
     return "";
 }
 
+// Finds VLC: a location you picked before, then PATH, then (on Windows) the
+// folder VLC's installer records in the registry and the usual Program Files
+// folders. If none work, asks you to point to it once and remembers that.
+QString MainWindow::find_vlc()
+{
+    QSettings settings("HDHomeRunQUI", "Config");
+    QString saved = settings.value("vlc_path").toString();
+    if (!saved.isEmpty() && QFileInfo(saved).isExecutable()) return saved;
+
+    QString found = QStandardPaths::findExecutable("vlc");
+#ifdef Q_OS_WIN
+    if (found.isEmpty()) {
+        QStringList candidates;
+        // VLC's installer writes InstallDir here (64-bit and 32-bit VLC)
+        for (auto format : { QSettings::Registry64Format, QSettings::Registry32Format }) {
+            QSettings reg("HKEY_LOCAL_MACHINE\\SOFTWARE\\VideoLAN\\VLC", format);
+            QString dir = reg.value("InstallDir").toString();
+            if (!dir.isEmpty()) candidates << dir + "/vlc.exe";
+        }
+        for (const char *env : { "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432" }) {
+            QString dir = qEnvironmentVariable(env);
+            if (!dir.isEmpty()) candidates << dir + "/VideoLAN/VLC/vlc.exe";
+        }
+        for (const QString &c : candidates) {
+            if (QFileInfo(c).isExecutable()) { found = QDir::cleanPath(c); break; }
+        }
+    }
+#endif
+    if (!found.isEmpty()) return found;
+
+    // Not found: ask once
+    QMessageBox::information(this, "View",
+        "VLC wasn't found. If it's installed, please show me where; it'll be remembered.\n"
+        "(VLC is free from videolan.org.)");
+#ifdef Q_OS_WIN
+    QString filter = "VLC (vlc.exe);;Programs (*.exe)";
+#else
+    QString filter = "VLC (vlc);;All files (*)";
+#endif
+    QString picked = QFileDialog::getOpenFileName(this, "Where is VLC?", QString(), filter);
+    if (picked.isEmpty() || !QFileInfo(picked).isExecutable()) return QString();
+    settings.setValue("vlc_path", picked);
+    return picked;
+}
+
+// hdhomerun_config, for Scan's fallback: on PATH, or (Windows) where
+// SiliconDust's installer puts it. Empty if it isn't installed.
+QString MainWindow::find_hdhomerun_config()
+{
+    QString found = QStandardPaths::findExecutable("hdhomerun_config");
+#ifdef Q_OS_WIN
+    if (found.isEmpty()) {
+        for (const char *env : { "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432" }) {
+            QString c = qEnvironmentVariable(env) + "/Silicondust/HDHomeRun/hdhomerun_config.exe";
+            if (!qEnvironmentVariable(env).isEmpty() && QFileInfo(c).isExecutable()) return QDir::cleanPath(c);
+        }
+    }
+#endif
+    return found;
+}
+
 int MainWindow::get_free_port() {
     QUdpSocket socket;
-    if (socket.bind(QHostAddress::AnyIPv4, 0)) {
+    // QHostAddress(...) spelled out: a bare enum is ambiguous between two bind() overloads in Qt 5
+    if (socket.bind(QHostAddress(QHostAddress::AnyIPv4), 0)) {
         int port = socket.localPort();
         socket.close();
         return port;
@@ -1963,6 +2045,12 @@ void MainWindow::on_ViewButton_clicked()
         return;
     }
 
+    QString vlc_path = find_vlc();
+    if (vlc_path.isEmpty()) {
+        ui->statusbar->showMessage("VLC not found; View needs VLC.");
+        return;
+    }
+
     QString vlc_url = QString("rtp://@:%1").arg(port);
     QStringList args;
     args << "--network-caching=1000";
@@ -1971,14 +2059,19 @@ void MainWindow::on_ViewButton_clicked()
     // 1. Start VLC. A fresh QProcess per view, so we never have to block
     //    waiting for the previous one to exit.
     vlc_process = new QProcess(this);
-    connect(vlc_process, &QProcess::finished, this, &MainWindow::handle_vlc_finished);
-    connect(vlc_process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError e) {
+    // QOverload: Qt 5 has two finished() signals; this names the one Qt 6 also has
+    connect(vlc_process, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+            this, &MainWindow::handle_vlc_finished);
+    connect(vlc_process, &QProcess::errorOccurred, this, [this, vlc_path](QProcess::ProcessError e) {
         if (e == QProcess::FailedToStart) {
             stop_view();
-            ui->statusbar->showMessage("Could not start VLC (is it installed and on PATH?).");
+            // Forget a saved location that no longer works, so View asks again
+            QSettings settings("HDHomeRunQUI", "Config");
+            if (settings.value("vlc_path").toString() == vlc_path) settings.remove("vlc_path");
+            ui->statusbar->showMessage("Could not start VLC at " + QDir::toNativeSeparators(vlc_path) + ".");
         }
     });
-    vlc_process->start("vlc", args);
+    vlc_process->start(vlc_path, args);
     ui->statusbar->showMessage("Starting VLC...");
 
     // 2./3. Give VLC 750 ms to open its socket, then set target and program --
@@ -2013,7 +2106,7 @@ void MainWindow::stop_view()
         vlc_process = nullptr;
         p->disconnect(this);   // its exit must not call back into us
         if (p->state() != QProcess::NotRunning) {
-            connect(p, &QProcess::finished, p, &QObject::deleteLater);
+            connect(p, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), p, &QObject::deleteLater);
             p->terminate();
             QTimer::singleShot(1500, p, [p]() {
                 if (p->state() != QProcess::NotRunning) p->kill();
