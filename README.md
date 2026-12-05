@@ -98,6 +98,11 @@ The program is `build-win/HDHomeRun-QUI.exe`.
 - The first scan, View or capture makes Windows Firewall ask whether to allow the program on the network. Allow it on private networks, or it won't find tuners or receive video.
 - **View** looks for VLC in its usual install folder. If it isn't there, you'll be asked where `vlc.exe` is, once.
 
+## Source layout
+
+- `main.cpp`, `mainwindow.*` — the QUI's window.
+- `core/` — **hdhr_core**, the code that doesn't depend on the window, built as a library so other tools can share it: status polling, channel maps, device discovery, and captures (ATSC 1.0 transport streams and ATSC 3.0 DBG/PCAP, with the TUI's file names, the details `.txt` and Restart on Error). It also holds the L1 parser files shared with the TUI and RENDER.
+
 ## Settings
 
 The save folder, remembered IP addresses and VLC location are stored with Qt's settings: in `~/.config/HDHomeRunQUI/Config.conf` on Linux, and in the registry under `HKEY_CURRENT_USER\Software\HDHomeRunQUI\Config` on Windows.
@@ -109,7 +114,7 @@ The save folder, remembered IP addresses and VLC location are stored with Qt's s
 - The L1 parser and PLP bitrate calculation follow `l1dump.c` from [dtv-utils](https://github.com/drmpeg/dtv-utils) by Ron Economos, and `atsc3_tables.h` is copied from its `l1dump.h` (GPLv3)
 - Written with the help of Google Gemini and Anthropic Claude
 
-`l1_detail_parser.c/.h`, `l1_details.c/.h` and `atsc3_tables.h` are shared with the HDHomeRun TUI and RENDER and are used here unchanged.
+`core/l1_detail_parser.c/.h`, `core/l1_details.c/.h` and `core/atsc3_tables.h` are shared with the HDHomeRun TUI and RENDER and are used here unchanged.
 
 ## License
 

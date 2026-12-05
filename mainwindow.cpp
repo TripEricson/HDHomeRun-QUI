@@ -1,8 +1,9 @@
 /*
  * mainwindow.cpp
  *
- * Main window: device discovery, tuning, signal status, PLP selection,
- * viewing in VLC, and ATSC 1.0 / 3.0 captures.
+ * Main window: device list, tuning, signal status, PLP selection, viewing
+ * in VLC, and starting/showing captures. Discovery, status polling, channel
+ * maps and the captures themselves are in core/ (hdhr_core).
  *
  * HDHomeRun QUI - Copyright (C) 2025 - Mark J. Colombo
  *
@@ -22,36 +23,34 @@
 
 #include "mainwindow.h"
 #include "ui_mainwindow.h"
-#include <QHostAddress>
-#include <QDebug>
 #include <QApplication>
-#include <QThread>
-#include <QStyle>
-#include <QIcon>
-#include <QMessageBox>
 #include <QClipboard>
-#include <QNetworkRequest>
-#include <QUrl>
-#include <QShortcut>
-#include <QMenu>
-#include <QSettings>
+#include <QDateTime>
+#include <QDebug>
+#include <QDialog>
 #include <QDir>
+#include <QFile>
 #include <QFileDialog>
-#include <QStandardPaths>
-#include <cerrno>
-#include <climits>
-#include <cstring>
+#include <QFileInfo>
+#include <QFontDatabase>
+#include <QIcon>
+#include <QInputDialog>
 #include <QIntValidator>
 #include <QMap>
-#include <QSet>
-#include <QFileInfo>
+#include <QMenu>
+#include <QMessageBox>
+#include <QSettings>
+#include <QShortcut>
+#include <QStandardPaths>
+#include <QStyle>
+#include <QTextEdit>
 #include <QTextStream>
+#include <QVBoxLayout>
+#include <cstring>
 #include <functional>
 #include <memory>
 
-// Include the parser here to avoid header conflicts in mainwindow.h
-// l1_detail_parser.* and l1_details.* are the shared TUI/RENDER files, used
-// unchanged. tuner.h / tuner_qui.c supply the tuner calls l1_details.c needs.
+// The shared TUI/RENDER L1 files, for the L1 Info window
 extern "C" {
 #include "l1_details.h"
 }
@@ -62,260 +61,10 @@ extern "C" {
 #define MAX_DISPLAY_LINES 1024
 #endif
 
-// =========================================================
-// SAVE WORKER (ATSC 1.0)
-// =========================================================
-SaveWorker::SaveWorker(QString dev_str, QString filename, int duration, bool restart_on_err, int tuner_idx, QObject *parent)
-    : QObject(parent), device_str(dev_str), file_name(filename), duration_sec(duration), restart_enabled(restart_on_err), tuner_index(tuner_idx), stop_requested(false) {}
-
-SaveWorker::~SaveWorker() {}
-
-void SaveWorker::request_stop() {
-    stop_requested = true;
-}
-
-void SaveWorker::process() {
-    // FIX #1: open a private device handle for this thread. libhdhomerun
-    // handles are not thread-safe, and the GUI thread keeps polling status
-    // on its own handle while we capture.
-    struct hdhomerun_device_t *device = hdhomerun_device_create_from_str(device_str.toUtf8().constData(), NULL);
-    if (!device) {
-        emit finished("Error: Device not connected.");
-        return;
-    }
-    hdhomerun_device_set_tuner(device, tuner_index);
-
-    auto parse = [](const char* s, const char* k) -> long {
-        const char* f = strstr(s, k);
-        return f ? strtol(f + strlen(k), NULL, 0) : 0;
-    };
-
-    // Wait (here, off the GUI thread) for the tuner to lock after the
-    // restore/retune that precedes a restart. Up to 5 s, stoppable.
-    for (int i = 0; i < 50 && !stop_requested; i++) {
-        struct hdhomerun_tuner_status_t st;
-        char *raw = NULL;
-        if (hdhomerun_device_get_tuner_status(device, &raw, &st) > 0 &&
-            strcmp(st.lock_str, "none") != 0 && st.symbol_error_quality >= 100) break;
-        QThread::msleep(100);
-    }
-    if (stop_requested) {
-        hdhomerun_device_destroy(device);
-        emit finished("Stopped.");
-        return;
-    }
-
-    // Capture initial debug stats for error checking
-    long start_te = 0, start_ne = 0, start_se = 0;
-    char debug_path[64];
-    snprintf(debug_path, sizeof(debug_path), "/tuner%d/debug", tuner_index);
-    char *debug_str = NULL;
-
-    // Always read the counters: they're reported at the end, as in the TUI
-    if (hdhomerun_device_get_var(device, debug_path, &debug_str, NULL) > 0) {
-        start_te = parse(debug_str, "te=");
-        start_ne = parse(debug_str, "ne=");
-        start_se = parse(debug_str, "se=");
-    }
-
-    if (hdhomerun_device_stream_start(device) <= 0) {
-        hdhomerun_device_destroy(device);
-        emit finished("Error: Failed to start stream.");
-        return;
-    }
-
-#ifdef _WIN32
-    // Windows: open by UTF-16 name, so folders with non-English names work
-    FILE *f = _wfopen(reinterpret_cast<const wchar_t *>(file_name.utf16()), L"wb");
-#else
-    FILE *f = fopen(QFile::encodeName(file_name).constData(), "wb");
-#endif
-    if (!f) {
-        hdhomerun_device_stream_stop(device);
-        hdhomerun_device_destroy(device);
-        emit finished("Error: Failed to open file.");
-        return;
-    }
-
-    qint64 start_time = QDateTime::currentMSecsSinceEpoch();
-    qint64 last_progress = -1000;
-    qint64 last_check = 0;
-    bool found_error = false;
-    bool write_failed = false;
-    int write_errno = 0;
-    unsigned long long total_bytes = 0;
-
-    while (!stop_requested) {
-        qint64 elapsed = QDateTime::currentMSecsSinceEpoch() - start_time;
-        if (elapsed >= (qint64)duration_sec * 1000) break;
-
-        // FIX #4: throttle progress to once per second instead of every loop pass
-        if (elapsed - last_progress >= 1000) {
-            last_progress = elapsed;
-            emit progress(duration_sec - (int)(elapsed / 1000));
-        }
-
-        size_t actual_size = 0;
-        uint8_t *video_data = hdhomerun_device_stream_recv(device, VIDEO_DATA_BUFFER_SIZE_1S, &actual_size);
-
-        if (video_data && actual_size > 0) {
-            if (fwrite(video_data, 1, actual_size, f) != actual_size) {
-                write_failed = true;   // disk full, removed drive, ...
-                write_errno = errno;
-                break;
-            }
-            total_bytes += actual_size;
-        } else {
-            // FIX #4: stream_recv doesn't block; sleep like hdhomerun_config does
-            QThread::msleep(64);
-        }
-
-        // FIX #4: check the error counters once per second, tracked by time
-        if (restart_enabled && (elapsed - last_check >= 1000)) {
-            last_check = elapsed;
-            if (hdhomerun_device_get_var(device, debug_path, &debug_str, NULL) > 0) {
-                long cur_te = parse(debug_str, "te=");
-                long cur_ne = parse(debug_str, "ne=");
-                long cur_se = parse(debug_str, "se=");
-
-                if (cur_te > start_te || cur_ne > start_ne || cur_se > start_se) {
-                    found_error = true;
-                    stop_requested = true;
-                }
-            }
-        }
-    }
-
-    if (fclose(f) != 0 && !write_failed) {   // buffered data can fail on close too
-        write_failed = true;
-        write_errno = errno;
-    }
-    hdhomerun_device_stream_stop(device);
-
-    // Errors during the capture, for the summary
-    long d_te = 0, d_ne = 0, d_se = 0;
-    if (hdhomerun_device_get_var(device, debug_path, &debug_str, NULL) > 0) {
-        d_te = parse(debug_str, "te=") - start_te;
-        d_ne = parse(debug_str, "ne=") - start_ne;
-        d_se = parse(debug_str, "se=") - start_se;
-    }
-    hdhomerun_device_destroy(device);
-
-    if (write_failed) {
-        emit finished(QString("Save stopped: couldn't write to %1 (%2).")
-                      .arg(file_name, QString::fromLocal8Bit(strerror(write_errno))));
-    } else if (found_error) {
-        emit error_detected(file_name);
-    } else if (total_bytes == 0) {
-        // Nothing arrived: don't leave an empty file behind
-        QFile::remove(file_name);
-        if (stop_requested) {
-            emit finished("Stopped; no data was saved.");
-        } else if (restart_enabled) {
-            emit error_detected(file_name);   // treat like any other error: retry
-        } else {
-            emit finished("Save failed: no data received from the tuner.");
-        }
-    } else {
-        QString msg = QString("Saved %1 MB to %2 - Errors: %3 transport, %4 network, %5 sequence")
-                          .arg((double)total_bytes / (1024.0*1024.0), 0, 'f', 2).arg(file_name)
-                          .arg(d_te).arg(d_ne).arg(d_se);
-        emit finished(msg);
-    }
-}
-
-
 // Text colours, as in the TUI: green = locked, red = not locked / encrypted.
 // Mid-tones, so they read on both light and dark themes.
 static const QColor kGoodColor(46, 160, 67);
 static const QColor kBadColor(209, 52, 56);
-
-// Reads /tunerN/<name> by name with get_var (libhdhomerun's shortcut getters
-// were getting error replies on the main connection). Returns an empty string
-// if the device refuses, and logs the device's own error text.
-static QString read_tuner_var(struct hdhomerun_device_t *dev, int tuner, const char *name)
-{
-    if (!dev) return QString();
-    char path[48];
-    snprintf(path, sizeof(path), "/tuner%d/%s", tuner, name);
-    char *val = NULL;
-    char *err = NULL;
-    int r = hdhomerun_device_get_var(dev, path, &val, &err);
-    if (r > 0 && val) return QString::fromUtf8(val);
-    qDebug() << "get" << path << "failed (" << r << "):"
-             << (err ? err : (r < 0 ? "communication error" : "no value"));
-    return QString();
-}
-
-// =========================================================
-// STATUS POLLER (own thread, own device handle)
-// =========================================================
-
-// Same test the GUI uses for "tech" models (parse_db_value(raw, "ss=") != -999)
-static bool status_has_dbm(const char *raw) {
-    const char *k = strstr(raw, "ss=");
-    return k && strchr(k, '(') != NULL;
-}
-
-StatusPoller::~StatusPoller() {
-    if (device) hdhomerun_device_destroy(device);
-}
-
-void StatusPoller::set_device(QString dev_str, int tuner, int generation) {
-    if (device) { hdhomerun_device_destroy(device); device = nullptr; }
-    current_generation = generation;
-    tuner_index = tuner;
-    if (dev_str.isEmpty()) return;
-    device = hdhomerun_device_create_from_str(dev_str.toUtf8().constData(), NULL);
-    if (device) hdhomerun_device_set_tuner(device, tuner);
-}
-
-void StatusPoller::poll() {
-    TunerSnapshot snap;
-    snap.generation = current_generation;
-    snap.timestamp_ms = QDateTime::currentMSecsSinceEpoch();
-
-    if (!device) { emit snapshot_ready(snap); return; }
-
-    // Every char* from libhdhomerun is copied into a QString immediately,
-    // because the next call on this handle overwrites the buffer.
-    char *s = NULL;
-    if (hdhomerun_device_get_tuner_status(device, &s, &snap.status) <= 0) {
-        emit snapshot_ready(snap);
-        return;
-    }
-    snap.ok = true;
-    snap.raw_status = QString::fromUtf8(s);
-    bool tech = status_has_dbm(s);
-
-    bool locked = strcmp(snap.status.lock_str, "none") != 0;
-    bool atsc3 = strstr(snap.status.lock_str, "atsc3") != NULL ||
-                 strncmp(snap.status.channel, "atsc3:", 6) == 0;
-
-    if (atsc3) {
-        s = NULL;
-        if (hdhomerun_device_get_tuner_plpinfo(device, &s) > 0 && s) snap.plpinfo = QString::fromUtf8(s);
-    }
-    if (locked) {
-        s = NULL;
-        if (hdhomerun_device_get_tuner_streaminfo(device, &s) > 0 && s) snap.streaminfo = QString::fromUtf8(s);
-    }
-
-    QByteArray debug_path = QString("/tuner%1/debug").arg(tuner_index).toLatin1();
-    s = NULL;
-    if (hdhomerun_device_get_var(device, debug_path.constData(), &s, NULL) > 0 && s) snap.debug = QString::fromUtf8(s);
-
-    s = NULL;
-    if (hdhomerun_device_get_tuner_target(device, &s) > 0 && s) snap.target = QString::fromUtf8(s);
-
-    if (locked && atsc3 && tech) {
-        QByteArray l1_path = QString("/tuner%1/l1detail").arg(tuner_index).toLatin1();
-        s = NULL;
-        if (hdhomerun_device_get_var(device, l1_path.constData(), &s, NULL) > 0 && s) snap.l1detail = QString::fromUtf8(s);
-    }
-
-    emit snapshot_ready(snap);
-}
 
 // =========================================================
 // MAIN WINDOW
@@ -333,16 +82,10 @@ MainWindow::MainWindow(QWidget *parent)
 
     active_device = nullptr;
     last_plp_freq = "";
-    nam = new QNetworkAccessManager(this);
-    current_reply = nullptr;
-    save_file = nullptr;
     is_saving = false;
-    save_is_atsc3 = false;
     is_seeking = false;
     seek_cancel_requested = false;
     current_tuner_index = 0;
-    save_worker = nullptr;
-    worker_thread = nullptr;
 
     vlc_process = nullptr;   // created per View in on_ViewButton_clicked()
 
@@ -356,27 +99,6 @@ MainWindow::MainWindow(QWidget *parent)
 
     status_timer = new QTimer(this);
     connect(status_timer, &QTimer::timeout, this, &MainWindow::request_status_poll);
-
-    atsc3_monitor_timer = new QTimer(this);
-    connect(atsc3_monitor_timer, &QTimer::timeout, this, &MainWindow::check_atsc3_status);
-
-    countdown_timer = new QTimer(this);
-    countdown_timer->setInterval(250);   // smooth second rollover
-    connect(countdown_timer, &QTimer::timeout, this, &MainWindow::update_atsc3_countdown);
-
-    restart_timer = new QTimer(this);
-    restart_timer->setSingleShot(true);
-
-    connect(restart_timer, &QTimer::timeout, this, [this](){
-        if (is_saving) {
-            // FIX #2: restart on the same path the save started on
-            if (save_is_atsc3) {
-                start_atsc3_save();
-            } else {
-                start_atsc1_save();
-            }
-        }
-    });
 
     QSettings settings("HDHomeRunQUI", "Config");
     save_directory = settings.value("save_directory", QStandardPaths::writableLocation(QStandardPaths::DownloadLocation)).toString();
@@ -491,7 +213,13 @@ MainWindow::~MainWindow()
     }
 
     status_timer->stop();
-    stop_current_save_operation();
+    if (capture) {
+        // Its destructor stops the capture and tunes back, without signals
+        capture->disconnect(this);
+        delete capture;
+        capture = nullptr;
+        is_saving = false;
+    }
     stop_view();   // also clears the tuner target so the device stops streaming
 
     poller_thread->quit();
@@ -539,93 +267,19 @@ void MainWindow::destroy_persistent_connection() {
     }
 }
 struct hdhomerun_device_t* MainWindow::get_device_handle() { return active_device; }
-long MainWindow::parse_status_value(const char *status_str, const char *key) {
-    if (!status_str || !key) return -999;
-    const char *found = strstr(status_str, key);
-    if (found) return strtol(found + strlen(key), NULL, 0);
-    return -999;
-}
-long MainWindow::parse_db_value(const char *status_str, const char *key) {
-    if (!status_str || !key) return -999;
-    const char *key_found = strstr(status_str, key);
-    if (key_found) {
-        const char *paren_open = strchr(key_found, '(');
-        if (paren_open) return strtol(paren_open + 1, NULL, 10);
-    }
-    return -999;
-}
-long MainWindow::get_stream_id_value(struct hdhomerun_device_t* device, bool is_atsc3) {
-    QByteArray info = read_tuner_var(device, current_tuner_index, is_atsc3 ? "plpinfo" : "streaminfo").toUtf8();
-    if (info.isEmpty()) return -999;
-    return parse_status_value(info.constData(), is_atsc3 ? "bsid=" : "tsid=");
-}
-
-// Channel number for a frequency in the current channel map: the entry whose
-// centre frequency is closest, less than 3 MHz away (inside a 6 MHz channel;
-// exactly 3 MHz is a band edge, not a channel). -1 if none.
-int MainWindow::frequency_to_channel(long freq) {
-    int best = -1;
-    long best_diff = 3000000;
-    for (int i = 0; i < channel_freqs.size(); i++) {
-        long diff = labs(channel_freqs[i] - freq);
-        if (diff < best_diff) { best_diff = diff; best = channel_numbers[i]; }
-    }
-    return best;
-}
-
-// Builds the channel list for a map (us-bcast, us-cable, us-hrc, us-irc, ...)
-// from libhdhomerun's tables, so gaps (e.g. broadcast 37) and cable channels
-// above 69 are handled. libhdhomerun orders entries by frequency; we sort by
-// channel number, since that's how the spinner and seek step.
+// Loads a channel map (us-bcast, us-cable, ...) and fits the spinner to it.
 void MainWindow::rebuild_channel_list(const QString &channelmap) {
-    QMap<int, long> by_number;
-    struct hdhomerun_channel_list_t *list = hdhomerun_channel_list_create(channelmap.toUtf8().constData());
-    if (list) {
-        for (struct hdhomerun_channel_entry_t *e = hdhomerun_channel_list_first(list); e;
-             e = hdhomerun_channel_list_next(list, e)) {
-            by_number.insert(hdhomerun_channel_entry_channel_number(e), (long)hdhomerun_channel_entry_frequency(e));
-        }
-        hdhomerun_channel_list_destroy(list);
-    }
-
-    // US broadcast TV ends at 36 since the repack; libhdhomerun's us-bcast
-    // table still lists 38-51 from before it.
-    const int last_channel = (channelmap == "us-bcast") ? 36 : INT_MAX;
-
-    channel_numbers.clear();
-    channel_freqs.clear();
-    for (auto it = by_number.cbegin(); it != by_number.cend(); ++it) {
-        if (it.key() > last_channel) break;   // QMap iterates in channel order
-        channel_numbers.append(it.key());
-        channel_freqs.append(it.value());
-    }
-    if (channel_numbers.isEmpty()) {
-        qDebug() << "No channel list for channel map" << channelmap;
-    }
+    channel_map.load(channelmap);
 
     // Read the value first: setting a lower maximum clamps it (e.g. cable 120
-    // would become broadcast 51), and the clamp must not retune the tuner.
+    // would become broadcast 36), and the clamp must not retune the tuner.
     int v = ui->ChannelWheel->value();
     ui->ChannelWheel->blockSignals(true);
-    ui->ChannelWheel->setMaximum(channel_numbers.isEmpty() ? 0 : channel_numbers.last());
+    ui->ChannelWheel->setMaximum(channel_map.isEmpty() ? 0 : channel_map.numbers().last());
     ui->ChannelWheel->blockSignals(false);
 
     // Keep the channel if it exists in the new map, otherwise show blank
-    set_wheel_silently(channel_numbers.contains(v) ? v : 0);
-}
-
-// Next channel in the map above (direction > 0) or below (< 0) 'from'.
-// With wrap, runs off one end onto the other. -1 if there isn't one.
-int MainWindow::next_valid_channel(int from, int direction, bool wrap) const {
-    if (channel_numbers.isEmpty()) return -1;
-    if (direction > 0) {
-        for (int n : channel_numbers) if (n > from) return n;
-        return wrap ? channel_numbers.first() : -1;
-    }
-    for (int i = channel_numbers.size() - 1; i >= 0; i--) {
-        if (channel_numbers[i] < from) return channel_numbers[i];
-    }
-    return wrap ? channel_numbers.last() : -1;
+    set_wheel_silently(channel_map.contains(v) ? v : 0);
 }
 
 // Moves the spinner without retuning.
@@ -673,30 +327,97 @@ void MainWindow::on_SaveButton_clicked()
     // A running VLC view and a save can't share the tuner target.
     stop_view();
 
-    set_ui_enabled(false);
-    is_saving = true;
-    save_attempts = 0;
-    plp_lock_checks = 0;
-    ui->SaveButton->setText("Stop");
-
     struct hdhomerun_tuner_status_t status;
     char *raw_s;
     if (hdhomerun_device_get_tuner_status(active_device, &raw_s, &status) <= 0) {
-        stop_current_save_operation();
         ui->statusbar->showMessage("Error reading status.");
         return;
     }
 
-    // TUI LOGIC: Save the original channel string exactly as it is now.
-    // This allows us to "restore" the tuner to this exact state (PLPs included)
-    // if we need to restart or when we finish.
-    saved_original_channel = QString::fromUtf8(status.channel);
+    CaptureRequest req;
+    req.device_ip = current_device_ip;
+    req.device_id = current_device_id;
+    req.tuner = current_tuner_index;
+    req.save_directory = save_directory;
+    req.duration_sec = duration;
+    req.restart_on_error = ui->RestartCheckbox->isChecked();
+    // TUI logic: the channel string exactly as it is now, so restarts and the
+    // end of the capture put the tuner back in this state (PLPs included).
+    req.original_channel = QString::fromUtf8(status.channel);
+    req.atsc3 = QString(status.lock_str).contains("atsc3");
+    req.channel_map = channel_map;
 
-    save_is_atsc3 = QString(status.lock_str).contains("atsc3");
-    if (save_is_atsc3) {
-        start_atsc3_save();
+    if (req.atsc3) {
+        // PCAP formats are offered on models that report dBm
+        if (ui->A3SaveTypeBox->isVisible()) {
+            QString txt = ui->A3SaveTypeBox->currentText();
+            if (txt == "ALP PCAP") req.atsc3_format = "alp-pcap";
+            else if (txt == "IPv4 PCAP") req.atsc3_format = "ipv4-pcap";
+        }
+        // The ticked PLPs; none ticked = whatever is locked when it starts
+        for (int i = 0; i < ui->PLPList->count(); ++i) {
+            QListWidgetItem *it = ui->PLPList->item(i);
+            if (it->checkState() == Qt::Checked) req.plps.append(it->data(Qt::UserRole).toInt());
+        }
+    }
+
+    start_capture(req);
+}
+
+void MainWindow::start_capture(const CaptureRequest &request)
+{
+    set_ui_enabled(false);
+    is_saving = true;
+    ui->SaveButton->setText("Stop");
+
+    capture = new CaptureSession(request, this);
+    connect(capture, &CaptureSession::status_message, this, [this](const QString &msg) {
+        ui->statusbar->showMessage(msg);
+    });
+    connect(capture, &CaptureSession::countdown, this, &MainWindow::show_save_remaining);
+    connect(capture, &CaptureSession::finished, this, &MainWindow::handle_capture_finished);
+    connect(capture, &CaptureSession::alert, this, [this](const QString &text, bool critical) {
+        // After the current call unwinds, so the dialog's event loop never
+        // runs inside the capture's own code
+        QTimer::singleShot(0, this, [this, text, critical]() {
+            if (critical) QMessageBox::critical(this, "Save", text);
+            else QMessageBox::warning(this, "Save", text);
+        });
+    });
+    capture->start();
+}
+
+void MainWindow::stop_current_save_operation()
+{
+    if (capture) capture->stop();   // reports back through handle_capture_finished
+}
+
+void MainWindow::handle_capture_finished(CaptureSession::Outcome outcome, const QString &message)
+{
+    Q_UNUSED(outcome);
+    if (capture) capture->deleteLater();
+    capture = nullptr;
+    is_saving = false;
+    set_ui_enabled(true);
+    ui->SaveButton->setText("Save");
+    ui->statusbar->showMessage(message);
+}
+
+// Button shows "Stop (0:27)", status bar names the file. -1: just "Stop".
+void MainWindow::show_save_remaining(int seconds)
+{
+    if (seconds < 0 || !capture) {
+        ui->SaveButton->setText("Stop");
+        return;
+    }
+    QString t = QString("%1:%2").arg(seconds / 60).arg(seconds % 60, 2, 10, QChar('0'));
+    ui->SaveButton->setText(QString("Stop (%1)").arg(t));
+    QString name = QFileInfo(capture->filename()).fileName();
+    QString kind = capture->is_atsc3() ? "3.0" : "1.0";
+    if (seconds > 0) {
+        ui->statusbar->showMessage(QString("Saving ATSC %1 - %2 remaining - %3").arg(kind).arg(t).arg(name));
     } else {
-        start_atsc1_save();
+        ui->statusbar->showMessage(QString("Saving ATSC %1 - finishing - %2").arg(kind).arg(name));
     }
 }
 
@@ -711,113 +432,6 @@ void MainWindow::on_SetFolderButton_clicked()
         settings.setValue("save_directory", save_directory);
         ui->statusbar->showMessage("Save location set to: " + save_directory);
     }
-}
-
-void MainWindow::teardown_atsc3_transfer() {
-    atsc3_monitor_timer->stop();
-    countdown_timer->stop();
-
-    if (current_reply) {
-        current_reply->disconnect();
-        current_reply->abort();
-        current_reply->deleteLater();
-        current_reply = nullptr;
-    }
-    if (save_file) {
-        save_file->close();
-        delete save_file;
-        save_file = nullptr;
-    }
-}
-
-// Mimics TUI `restore_and_exit` logic: re-tune to the original channel string.
-// Non-blocking: we no longer sit in wait_for_lock on the GUI thread. The status
-// poller shows the lock as it comes in, an ATSC 1.0 restart waits for lock
-// inside the worker thread, and an ATSC 3.0 HTTP request tunes the tuner itself.
-void MainWindow::restore_tuner_state() {
-    if (!active_device) return;
-
-    // Default fallback if we somehow didn't save state
-    if (saved_original_channel.isEmpty()) {
-        QString target_path = QString("/tuner%1/target").arg(current_tuner_index);
-        hdhomerun_device_set_var(active_device, target_path.toStdString().c_str(), "none", NULL, NULL);
-        return;
-    }
-
-    hdhomerun_device_set_tuner_channel(active_device, saved_original_channel.toStdString().c_str());
-}
-
-// An HTTP stream from port 5004 holds the tuner's lockkey. After we abort the
-// request the device can keep holding it, so the next request for that same
-// tuner gets "503 Service Unavailable". "lockkey force" frees it immediately.
-//
-// Only force it free if the lock is ours: /tunerN/lockkey reports "none" or
-// the address of the client holding the lock. If a DVR or another app has
-// taken the tuner, leave it alone and return that client's address.
-// If the reply isn't an address we recognise, fall back to forcing it free,
-// since that's what fixed the 503s.
-QString MainWindow::release_tuner_from_http() {
-    if (!active_device) return QString();
-
-    QString holder = read_tuner_var(active_device, current_tuner_index, "lockkey").trimmed();
-    QHostAddress holder_addr(holder);
-    QString me = get_local_ip_address();
-
-    if (holder.isEmpty() || holder.compare("none", Qt::CaseInsensitive) == 0) {
-        // Not locked: nothing to free
-    } else if (!holder_addr.isNull() && !me.isEmpty() && !holder_addr.isEqual(QHostAddress(me))) {
-        qDebug() << "Tuner" << current_tuner_index << "is locked by" << holder
-                 << "(this PC is" << me << ") - not forcing it free.";
-        return holder;
-    } else {
-        if (hdhomerun_device_tuner_lockkey_force(active_device) <= 0) {
-            qDebug() << "lockkey force failed on tuner" << current_tuner_index;
-        }
-    }
-
-    QString target_path = QString("/tuner%1/target").arg(current_tuner_index);
-    hdhomerun_device_set_var(active_device, target_path.toStdString().c_str(), "none", NULL, NULL);
-    return QString();
-}
-
-void MainWindow::stop_current_save_operation() {
-    bool was_saving = is_saving;
-    teardown_atsc3_transfer();
-
-    if (restart_timer->isActive()) restart_timer->stop();
-
-    cleanup_atsc1_worker();
-
-    QString taken_by;
-    if (was_saving && save_is_atsc3) taken_by = release_tuner_from_http();
-
-    // Use TUI restoration logic -- unless someone else has the tuner now,
-    // in which case retuning it would fail (and isn't ours to do).
-    if (taken_by.isEmpty()) restore_tuner_state();
-
-    is_saving = false;
-    set_ui_enabled(true);
-    ui->SaveButton->setText("Save");
-    if (taken_by.isEmpty()) {
-        ui->statusbar->showMessage("Save stopped/finished.");
-    } else {
-        ui->statusbar->showMessage(QString("Save stopped. Tuner %1 is now in use by %2.")
-                                   .arg(current_tuner_index).arg(taken_by));
-    }
-}
-
-// FIX #3: single owner for the worker and its thread. Nothing uses
-// deleteLater any more; the GUI thread stops, joins and deletes both, so
-// there is never a dangling save_worker pointer.
-void MainWindow::cleanup_atsc1_worker() {
-    if (!worker_thread) return;
-    if (save_worker) save_worker->request_stop();
-    worker_thread->quit();
-    worker_thread->wait();
-    delete save_worker;
-    save_worker = nullptr;
-    delete worker_thread;
-    worker_thread = nullptr;
 }
 
 void MainWindow::set_ui_enabled(bool enabled) {
@@ -836,451 +450,6 @@ void MainWindow::set_ui_enabled(bool enabled) {
     if(ui->DurationBox) ui->DurationBox->setEnabled(enabled);
     if(ui->RestartCheckbox) ui->RestartCheckbox->setEnabled(enabled);
     if(ui->A3SaveTypeBox) ui->A3SaveTypeBox->setEnabled(enabled);
-}
-
-// --- ATSC 3.0 Logic ---
-
-// Retries until it succeeds or you press Stop (no attempt limit, as in the TUI).
-void MainWindow::perform_auto_restart() {
-    {
-        teardown_atsc3_transfer();
-        remove_capture_files();
-
-        // Free the tuner from the aborted HTTP stream (avoids 503 on retry),
-        // then restore state to clear hardware buffers (TUI logic). If another
-        // client has taken the tuner, a retry can't succeed: give up instead.
-        QString taken_by = release_tuner_from_http();
-        if (!taken_by.isEmpty()) {
-            QString msg = QString("Capture stopped: tuner %1 is now in use by %2.")
-                              .arg(current_tuner_index).arg(taken_by);
-            stop_current_save_operation();
-            ui->statusbar->showMessage(msg);
-            QMessageBox::warning(this, "Save", msg);
-            return;
-        }
-        restore_tuner_state();
-
-        // Back off a little more on each attempt -- 2, 4, 6, 8 s -- then
-        // hold at 10 s, so a long run of retries doesn't hammer the device.
-        int delay_ms = qMin(2000 * save_attempts, 10000);
-        ui->statusbar->showMessage(QString("Restarting capture in %1 s (attempt %2)...")
-                                   .arg(delay_ms / 1000).arg(save_attempts + 1));
-
-        set_ui_enabled(false);
-        ui->SaveButton->setText("Stop");
-
-        restart_timer->start(delay_ms);
-    }
-}
-
-void MainWindow::start_atsc3_save() {
-    save_attempts++;
-
-    // Only configure basic params on first attempt, otherwise preserve cached state
-    if (save_attempts == 1) {
-        cached_duration = ui->DurationBox->text().toInt();
-        if (cached_duration <= 0) cached_duration = 30;
-
-        cached_format = "dbg";
-        cached_is_pcap = false;
-
-        if (ui->A3SaveTypeBox->isVisible()) {
-            QString txt = ui->A3SaveTypeBox->currentText();
-            if (txt == "ALP PCAP") { cached_format = "alp-pcap"; cached_is_pcap = true; }
-            else if (txt == "IPv4 PCAP") { cached_format = "ipv4-pcap"; cached_is_pcap = true; }
-        }
-
-        cached_plp_str = "";
-        // Try to get PLPs from UI list
-        if (ui->PLPList->count() > 0) {
-            QStringList plps;
-            for(int i=0; i<ui->PLPList->count(); ++i) {
-                QListWidgetItem* it = ui->PLPList->item(i);
-                if (it->checkState() == Qt::Checked) {
-                    plps.append(QString("p%1").arg(it->data(Qt::UserRole).toInt()));
-                }
-            }
-            cached_plp_str = plps.join("");
-        }
-
-        // Fallback: Parse currently locked PLPs if none selected in UI
-        if (cached_plp_str.isEmpty()) {
-            QString pi = read_tuner_var(active_device, current_tuner_index, "plpinfo");
-            if (!pi.isEmpty()) {
-                QStringList lines = pi.split('\n');
-                for(const QString &line : lines) {
-                    if(line.contains("lock=1")) {
-                        int id = line.split(':').first().toInt();
-                        cached_plp_str += QString("p%1").arg(id);
-                    }
-                }
-            }
-        }
-    }
-
-    // Wait for every requested PLP to lock before starting, as the TUI does:
-    // up to 3 more checks, 1 s apart (on a timer, so the window stays usable).
-    {
-        QSet<int> wanted;
-        for (const QString &id : cached_plp_str.split('p', Qt::SkipEmptyParts)) wanted.insert(id.toInt());
-
-        QSet<int> locked;
-        QString pi = read_tuner_var(active_device, current_tuner_index, "plpinfo");
-        for (const QString &line : pi.split('\n')) {
-            int colon = line.indexOf(':');
-            bool ok = false;
-            int id = (colon > 0) ? line.left(colon).trimmed().toInt(&ok) : -1;
-            if (ok && line.contains("lock=1")) locked.insert(id);
-        }
-        int locked_wanted = (wanted & locked).size();
-
-        if (wanted.isEmpty() || locked_wanted < wanted.size()) {
-            if (plp_lock_checks < 3) {
-                plp_lock_checks++;
-                save_attempts--;   // not an attempt yet
-                ui->statusbar->showMessage(wanted.isEmpty()
-                    ? QString("No locked PLPs yet, retrying... (%1/3)").arg(plp_lock_checks)
-                    : QString("Waiting for all PLPs to lock (%1/%2)... (%3/3)")
-                          .arg(locked_wanted).arg(wanted.size()).arg(plp_lock_checks));
-                restart_timer->start(1000);   // comes back here; Stop cancels it
-                return;
-            }
-            QString msg = wanted.isEmpty() ? "No locked PLPs found for the ATSC 3.0 capture."
-                                           : "Could not lock all requested PLPs. Capture not started.";
-            stop_current_save_operation();
-            ui->statusbar->showMessage(msg);
-            return;
-        }
-        plp_lock_checks = 0;
-    }
-
-    // Parse frequency from saved original channel string for filename/url
-    QString freq_part = "0";
-    if (!saved_original_channel.isEmpty()) {
-        QStringList parts = saved_original_channel.split(':');
-        if (parts.size() > 1) freq_part = parts[1];
-    }
-
-    // Try to convert freq to channel number for cleaner filename
-    bool ok;
-    long freq_val = freq_part.toLong(&ok);
-    if (ok && freq_val > 1000000) {
-        int ch = frequency_to_channel(freq_val);
-        if (ch > 0) freq_part = QString::number(ch);
-    }
-
-    // Same name as the TUI: rf<ch>-bsid<id>-<plps>-<time>.<ext>. The ID is the
-    // BSID, else the TSID, else 0 -- also as the TUI does it.
-    long id = get_stream_id_value(active_device, true);
-    if (id == -999) id = get_stream_id_value(active_device, false);
-    if (id == -999) id = 0;
-
-    QString timestamp = QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss");
-    QString ext = cached_is_pcap ? ".pcap" : ".dbg";
-    QString file_only = QString("rf%1-bsid%2-%3-%4%5").arg(freq_part).arg(id).arg(cached_plp_str).arg(timestamp).arg(ext);
-
-    current_save_filename = QDir(save_directory).filePath(file_only);
-
-    // URL construction requires the raw frequency part from the original channel string usually
-    QString raw_freq = "0";
-    if (!saved_original_channel.isEmpty()) {
-        QStringList parts = saved_original_channel.split(':');
-        if (parts.size() > 1) raw_freq = parts[1];
-    }
-
-    QString url_str = QString("http://%1:5004/tuner%2/ch%3%4?format=%5&duration=%6")
-                          .arg(current_device_ip)
-                          .arg(current_tuner_index)
-                          .arg(raw_freq)
-                          .arg(cached_plp_str)
-                          .arg(cached_format)
-                          .arg(cached_duration);
-
-    qDebug() << "Saving URL:" << url_str;
-
-    teardown_atsc3_transfer();
-
-    save_file = new QFile(current_save_filename);
-    if (!save_file->open(QIODevice::WriteOnly)) {
-        stop_current_save_operation();
-        QMessageBox::critical(this, "Error", "Could not open file for writing.");
-        return;
-    }
-
-    // The .txt goes first: the HTTP request below makes the device retune,
-    // and for a moment PLP info and the L1 string aren't available.
-    write_l1_sidecar();
-
-    QNetworkRequest request(url_str);
-    // FIX: This header is MANDATORY for the device to release the lock immediately upon finish/abort
-    request.setRawHeader("Connection", "close");
-
-    current_reply = nam->get(request);
-
-    connect(current_reply, &QNetworkReply::readyRead, this, &MainWindow::handle_atsc3_readyRead);
-    connect(current_reply, &QNetworkReply::finished, this, &MainWindow::handle_atsc3_save_finished);
-
-    ui->SaveButton->setText("Stop");
-    ui->statusbar->showMessage(QString("Saving ATSC 3.0 to %1...").arg(current_save_filename));
-
-    // The HTTP request makes the device retune, so the signal looks bad for
-    // the first second or two. check_atsc3_status() waits for a clean lock
-    // before it starts treating drops as errors.
-    atsc3_save_started_ms = QDateTime::currentMSecsSinceEpoch();
-    atsc3_seen_good = false;
-    if (ui->RestartCheckbox->isChecked()) {
-        atsc3_monitor_timer->start(1000);
-    }
-
-    countdown_end_ms = atsc3_save_started_ms + (qint64)cached_duration * 1000;
-    update_atsc3_countdown();
-    countdown_timer->start();
-}
-
-void MainWindow::handle_atsc3_readyRead() {
-    if (!current_reply || !save_file) return;
-    // Don't write an HTTP error page (e.g. a 503 body) into the capture file.
-    int http_status = current_reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-    if (http_status != 0 && http_status != 200) return;
-
-    QByteArray data = current_reply->readAll();
-    if (data.isEmpty()) return;
-    if (save_file->write(data) != data.size()) {
-        // Disk full, removed drive, etc. Keep what was written and stop.
-        QString why = save_file->errorString();
-        QString name = current_save_filename;
-        stop_current_save_operation();
-        ui->statusbar->showMessage(QString("Save stopped: couldn't write to %1 (%2).").arg(name, why));
-        QMessageBox::critical(this, "Save", QString("Couldn't write to %1:\n%2").arg(name, why));
-    }
-}
-
-void MainWindow::handle_atsc3_save_finished() {
-    if (!is_saving || !current_reply) return;
-
-    QNetworkReply::NetworkError err = current_reply->error();
-    int http_status = current_reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-
-    if (err == QNetworkReply::NoError) {
-        handle_atsc3_readyRead();   // drain anything left in the buffer
-        if (!is_saving || !save_file) return;   // a write error already stopped the save
-
-        qint64 bytes = save_file->size();
-        if (bytes == 0) {
-            // The device closed the stream without sending anything
-            qDebug() << "ATSC 3.0 save: no data received.";
-            if (ui->RestartCheckbox->isChecked()) {
-                perform_auto_restart();
-                return;
-            }
-            teardown_atsc3_transfer();
-            remove_capture_files();
-            stop_current_save_operation();
-            ui->statusbar->showMessage("Save failed: no data received from the tuner.");
-            return;
-        }
-
-        QString done = QString("Saved %1 MB to %2")
-                           .arg((double)bytes / (1024.0*1024.0), 0, 'f', 2)
-                           .arg(current_save_filename);
-        stop_current_save_operation();
-        ui->statusbar->showMessage(done);
-        return;
-    }
-
-    // Log what the device actually said -- HDHomeRun puts the reason in the body.
-    QString reason = current_reply->attribute(QNetworkRequest::HttpReasonPhraseAttribute).toString();
-    QString body = QString::fromUtf8(current_reply->readAll()).trimmed().left(200);
-    qDebug() << "Network Error during save:" << err << "HTTP" << http_status << reason << body;
-
-    if (ui->RestartCheckbox->isChecked()) {
-        perform_auto_restart();
-        return;
-    }
-
-    QString msg = QString("Download Error: %1").arg(current_reply->errorString());
-    if (!body.isEmpty()) msg += " (" + body + ")";
-    teardown_atsc3_transfer();   // close the file before deleting it
-    remove_capture_files();
-    stop_current_save_operation();
-    ui->statusbar->showMessage(msg);   // after stop, so it isn't overwritten
-}
-
-// Runs once a second during an ATSC 3.0 save when "Restart on Error" is on.
-// Uses the poller's latest snapshot, so it never blocks the GUI.
-void MainWindow::check_atsc3_status() {
-    if (!is_saving || !save_is_atsc3) return;
-
-    const TunerSnapshot &snap = last_snapshot;
-    // Only trust a snapshot taken after this attempt's request went out
-    if (!snap.ok || snap.timestamp_ms < atsc3_save_started_ms) return;
-
-    qint64 since_start = QDateTime::currentMSecsSinceEpoch() - atsc3_save_started_ms;
-    bool locked = strcmp(snap.status.lock_str, "none") != 0;
-    bool clean = locked && snap.status.symbol_error_quality >= 100;
-
-    if (!atsc3_seen_good) {
-        // Grace period: the HTTP request retunes the tuner, so wait for the
-        // first clean reading before counting anything as an error.
-        if (clean) {
-            atsc3_seen_good = true;
-            qDebug() << "ATSC 3.0 save: clean lock after" << since_start << "ms";
-        } else if (since_start > 10000) {
-            qDebug() << "ATSC 3.0 save: no clean lock within 10 s.";
-            perform_auto_restart();
-        }
-        return;
-    }
-
-    if (!clean) {
-        qDebug() << "Signal Quality Drop Detected during Save. seq =" << snap.status.symbol_error_quality
-                 << "lock =" << snap.status.lock_str;
-        perform_auto_restart();
-    }
-}
-
-// --- ATSC 1.0 Logic ---
-
-void MainWindow::start_atsc1_save() {
-    save_attempts++;
-
-    int duration = ui->DurationBox->text().toInt();
-    if (duration <= 0) duration = 30;
-
-    QString freq_part = "0";
-    if (!saved_original_channel.isEmpty()) {
-        // Handle standard "auto:33" or "ch33" formats
-        if (saved_original_channel.contains(":")) {
-            freq_part = saved_original_channel.split(':').value(1, "0");
-        } else if (saved_original_channel.startsWith("ch")) {
-            freq_part = saved_original_channel.mid(2);
-        }
-    }
-
-    bool ok;
-    long freq_val = freq_part.toLong(&ok);
-    if (ok && freq_val > 1000000) {
-        int ch = frequency_to_channel(freq_val);
-        if (ch > 0) freq_part = QString::number(ch);
-    }
-
-    long id = get_stream_id_value(active_device, false);
-    if (id == -999) id = 0;   // as the TUI names it when there's no TSID
-
-    QString timestamp = QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss");
-    QString file_only = QString("rf%1-tsid%2-%3.ts").arg(freq_part).arg(id).arg(timestamp);
-
-    current_save_filename = QDir(save_directory).filePath(file_only);
-
-    cleanup_atsc1_worker();   // never leave a previous worker behind
-
-    worker_thread = new QThread;
-    save_worker = new SaveWorker(device_connect_string(), current_save_filename, duration, ui->RestartCheckbox->isChecked(), current_tuner_index);
-    save_worker->moveToThread(worker_thread);
-
-    connect(worker_thread, &QThread::started, save_worker, &SaveWorker::process);
-    connect(save_worker, &SaveWorker::finished, this, &MainWindow::handle_atsc1_worker_finished);
-    connect(save_worker, &SaveWorker::error_detected, this, &MainWindow::handle_atsc1_worker_error);
-    connect(save_worker, &SaveWorker::progress, this, &MainWindow::handle_atsc1_worker_progress);
-    // FIX #3: no deleteLater here -- cleanup_atsc1_worker() owns deletion.
-
-    ui->SaveButton->setText("Stop");
-
-    worker_thread->start();
-    ui->statusbar->showMessage(QString("Saving ATSC 1.0 to %1...").arg(current_save_filename));
-}
-
-void MainWindow::handle_atsc1_worker_progress(int remaining) {
-    if (!is_saving) return;
-    show_save_remaining(remaining);
-}
-
-// Shared countdown display: button shows "Stop (0:27)", status bar names the file.
-void MainWindow::show_save_remaining(int seconds)
-{
-    if (seconds < 0) seconds = 0;
-    QString t = QString("%1:%2").arg(seconds / 60).arg(seconds % 60, 2, 10, QChar('0'));
-    ui->SaveButton->setText(QString("Stop (%1)").arg(t));
-    QString name = QFileInfo(current_save_filename).fileName();
-    if (seconds > 0) {
-        ui->statusbar->showMessage(QString("Saving ATSC %1 - %2 remaining - %3")
-                                   .arg(save_is_atsc3 ? "3.0" : "1.0").arg(t).arg(name));
-    } else {
-        ui->statusbar->showMessage(QString("Saving ATSC %1 - finishing - %2")
-                                   .arg(save_is_atsc3 ? "3.0" : "1.0").arg(name));
-    }
-}
-
-void MainWindow::update_atsc3_countdown()
-{
-    if (!is_saving || !save_is_atsc3) { countdown_timer->stop(); return; }
-    qint64 left_ms = countdown_end_ms - QDateTime::currentMSecsSinceEpoch();
-    int left = left_ms > 0 ? (int)((left_ms + 999) / 1000) : 0;   // round up
-    show_save_remaining(left);
-}
-
-// "rf33-p0p1-20261113-150400.pcap" -> "rf33-p0p1-20261113-150400.txt"
-QString MainWindow::l1_sidecar_filename() const
-{
-    if (current_save_filename.isEmpty()) return QString();
-    QFileInfo fi(current_save_filename);
-    return fi.dir().filePath(fi.completeBaseName() + ".txt");
-}
-
-// Writes the same details .txt the TUI saves with its captures (PLP info with
-// required SNR, IDs, the full L1 parse and the raw L1 string), using the TUI's
-// save_atsc3_details_auto() from l1_details.c. Uses its own connection.
-void MainWindow::write_l1_sidecar()
-{
-    struct hdhomerun_device_t *dev =
-        hdhomerun_device_create_from_str(device_connect_string().toUtf8().constData(), NULL);
-    if (!dev) {
-        qDebug() << "Details .txt: couldn't open a connection to the tuner.";
-        return;
-    }
-    hdhomerun_device_set_tuner(dev, current_tuner_index);
-    struct tuner t = { dev, current_tuner_index };
-
-    // It replaces the capture's extension with .txt -- same as l1_sidecar_filename()
-    QByteArray fname = QFile::encodeName(current_save_filename);
-    if (save_atsc3_details_auto(&t, fname.constData()) != 0) {
-        qDebug() << "Details .txt: not written (no PLP info from the tuner?)";
-    }
-    hdhomerun_device_destroy(dev);
-}
-
-void MainWindow::remove_capture_files()
-{
-    if (current_save_filename.isEmpty()) return;
-    QFile::remove(current_save_filename);
-    QString txt = l1_sidecar_filename();
-    if (!txt.isEmpty()) QFile::remove(txt);
-}
-
-void MainWindow::handle_atsc1_worker_finished(QString msg) {
-    // FIX #3: a queued 'finished' can arrive after the user already pressed
-    // Stop (which cleaned everything up). Ignore it then.
-    if (!is_saving) return;
-    stop_current_save_operation();
-    ui->statusbar->showMessage(msg);   // after stop, so it isn't overwritten
-}
-
-void MainWindow::handle_atsc1_worker_error(QString filename) {
-    if (!is_saving) return;
-    QFile::remove(filename);
-
-    // Retries until it succeeds or you press Stop (no attempt limit, as in the TUI)
-    cleanup_atsc1_worker();
-
-    // TUI LOGIC: Restore state to clear hardware buffers
-    restore_tuner_state();
-
-    ui->statusbar->showMessage(QString("Error detected. Restarting capture (attempt %1)...").arg(save_attempts + 1));
-
-    set_ui_enabled(false);
-    ui->SaveButton->setText("Stop");
-
-    restart_timer->start(2000);
 }
 
 // =========================================================
@@ -1356,147 +525,6 @@ void MainWindow::on_ScanButton_clicked()
     });
 }
 
-// Background part of Scan: broadcast discovery, then the hdhomerun_config
-// fallback, then the remembered addresses. No UI access here -- it runs on
-// scan_thread.
-QList<MainWindow::FoundDevice> MainWindow::discover_all_devices(const QStringList &remembered_ips)
-{
-    QList<FoundDevice> found;
-
-    struct hdhomerun_discover_t *ds = hdhomerun_discover_create(NULL);
-    if (ds) {
-        uint32_t device_types[1] = { HDHOMERUN_DEVICE_TYPE_TUNER };
-        // IPv4 broadcast discovery (as in the TUI)
-        if (hdhomerun_discover2_find_devices_broadcast(ds, HDHOMERUN_DISCOVER_FLAGS_IPV4_GENERAL, device_types, 1) > 0) {
-            for (struct hdhomerun_discover2_device_t *device = hdhomerun_discover2_iter_device_first(ds);
-                 device; device = hdhomerun_discover2_iter_device_next(device)) {
-                FoundDevice d;
-                d.device_id = QString::number(hdhomerun_discover2_device_get_device_id(device), 16).toUpper();
-                d.tuner_count = hdhomerun_discover2_device_get_tuner_count(device);
-
-                struct hdhomerun_discover2_device_if_t *device_if = hdhomerun_discover2_iter_device_if_first(device);
-                char ip_str[64] = {0};
-                if (device_if) {
-                    struct sockaddr_storage ip_address;
-                    hdhomerun_discover2_device_if_get_ip_addr(device_if, &ip_address);
-                    hdhomerun_sock_sockaddr_to_ip_str(ip_str, (struct sockaddr *)&ip_address, true);
-                }
-                d.ip = QString::fromUtf8(ip_str);
-                d.discovered = true;
-                if (d.tuner_count > 0) found.append(d);
-            }
-        }
-        hdhomerun_discover_destroy(ds);
-    }
-
-    // Fallback kept just in case, but discovery above should suffice.
-    // Only if hdhomerun_config is installed (on Windows it usually isn't on PATH).
-    QString hdhr_config = found.isEmpty() ? find_hdhomerun_config() : QString();
-    if (found.isEmpty() && hdhr_config.isEmpty()) {
-        qDebug() << "Library scan found nothing, and hdhomerun_config isn't installed for the fallback.";
-    }
-    if (found.isEmpty() && !hdhr_config.isEmpty()) {
-        qDebug() << "Library scan failed/empty. Trying" << hdhr_config << "discover...";
-        QProcess discoverProc;
-        discoverProc.start(hdhr_config, QStringList() << "discover");
-        discoverProc.waitForFinished(5000);   // off the GUI thread now, so it can take its time
-
-        QString output = discoverProc.readAllStandardOutput();
-        for (const QString &line : output.split('\n')) {
-            if (!line.startsWith("hdhomerun device", Qt::CaseInsensitive)) continue;
-            QStringList parts = line.split(' ', Qt::SkipEmptyParts);
-            if (parts.size() < 6) continue;
-            QString ip_addr = parts[5].trimmed();
-
-            // Ask the device for its real tuner count
-            FoundDevice d;
-            d.ip = ip_addr;
-            d.discovered = true;
-            if (detect_device(ip_addr, &d.device_id, &d.tuner_count)) {
-                found.append(d);
-            } else {
-                qDebug() << "hdhomerun_config listed" << ip_addr << "but it didn't answer.";
-            }
-        }
-    }
-
-    // Remembered addresses (from Enter IP). Ones discovery already found are
-    // just marked; the rest are asked directly; no answer -> tuner_count 0.
-    for (const QString &ip : remembered_ips) {
-        bool already = false;
-        for (FoundDevice &f : found) {
-            if (f.ip == ip) { f.remembered = true; already = true; break; }
-        }
-        if (already) continue;
-
-        FoundDevice d;
-        d.ip = ip;
-        d.remembered = true;
-        if (detect_device(ip, &d.device_id, &d.tuner_count)) {
-            // Same device, found by discovery under another address?
-            for (FoundDevice &f : found) {
-                if (f.device_id == d.device_id) { f.remembered = true; already = true; break; }
-            }
-            if (already) continue;
-        } else {
-            d.tuner_count = 0;
-        }
-        found.append(d);
-    }
-    return found;
-}
-
-// Asks the device itself for its ID and tuner count, instead of guessing from
-// the device ID. First a targeted discovery (UDP to that one address, which
-// reports the tuner count); if that gets no answer -- some routed networks drop
-// it -- falls back to the TCP control connection and probes /tunerN/status.
-bool MainWindow::detect_device(const QString &ip, QString *device_id_out, int *tuner_count_out)
-{
-    *device_id_out = QString();
-    *tuner_count_out = 0;
-
-    struct sockaddr_storage addr;
-    if (hdhomerun_sock_ip_str_to_sockaddr(ip.toUtf8().constData(), &addr)) {
-        struct hdhomerun_discover_t *ds = hdhomerun_discover_create(NULL);
-        if (ds) {
-            uint32_t types[1] = { HDHOMERUN_DEVICE_TYPE_TUNER };
-            if (hdhomerun_discover2_find_devices_targeted(ds, (const struct sockaddr *)&addr, types, 1) > 0) {
-                struct hdhomerun_discover2_device_t *d = hdhomerun_discover2_iter_device_first(ds);
-                if (d) {
-                    *device_id_out = QString::number(hdhomerun_discover2_device_get_device_id(d), 16).toUpper();
-                    *tuner_count_out = hdhomerun_discover2_device_get_tuner_count(d);
-                }
-            }
-            hdhomerun_discover_destroy(ds);
-        }
-        if (!device_id_out->isEmpty() && *tuner_count_out > 0) return true;
-    }
-
-    // Fallback: control connection
-    struct hdhomerun_device_t *dev = hdhomerun_device_create_from_str(ip.toUtf8().constData(), NULL);
-    if (!dev) return false;
-
-    uint32_t id = hdhomerun_device_get_device_id(dev);
-    if (id == 0) {                      // nothing answered at that address
-        hdhomerun_device_destroy(dev);
-        return false;
-    }
-    *device_id_out = QString::number(id, 16).toUpper();
-
-    int count = 0;
-    for (int t = 0; t < 16; t++) {
-        char path[32];
-        char *val = NULL;
-        snprintf(path, sizeof(path), "/tuner%d/status", t);
-        if (hdhomerun_device_get_var(dev, path, &val, NULL) <= 0) break;   // no such tuner
-        count++;
-    }
-    hdhomerun_device_destroy(dev);
-
-    *tuner_count_out = count;
-    return count > 0;
-}
-
 void MainWindow::add_device_tuners(const QString &ip, const QString &device_id, int tuner_count,
                                    bool remembered, bool discovered)
 {
@@ -1536,18 +564,6 @@ void MainWindow::select_first_tuner()
             return;
         }
     }
-}
-
-QStringList MainWindow::remembered_ips() const
-{
-    QSettings settings("HDHomeRunQUI", "Config");
-    return settings.value("RememberedIPs").toStringList();
-}
-
-void MainWindow::set_remembered_ips(const QStringList &ips)
-{
-    QSettings settings("HDHomeRunQUI", "Config");
-    settings.setValue("RememberedIPs", ips);
 }
 
 void MainWindow::remember_ip(const QString &ip)
@@ -1702,20 +718,7 @@ void MainWindow::on_DeviceList_itemClicked(QListWidgetItem *item)
 // four US maps if the device doesn't say.
 void MainWindow::populate_channel_maps()
 {
-    QStringList maps;
-    if (active_device) {
-        char *val = NULL;
-        if (hdhomerun_device_get_var(active_device, "/sys/features", &val, NULL) > 0 && val) {
-            for (const QString &line : QString::fromUtf8(val).split('\n')) {
-                if (line.startsWith("channelmap:")) {
-                    maps = line.mid(11).split(' ', Qt::SkipEmptyParts);
-                    break;
-                }
-            }
-        }
-    }
-    if (maps.isEmpty()) maps = QStringList{"us-bcast", "us-cable", "us-hrc", "us-irc"};
-
+    QStringList maps = ChannelMap::supported_maps(active_device);
     QString current = ui->BroadcastMapBox->currentText();
     ui->BroadcastMapBox->blockSignals(true);
     ui->BroadcastMapBox->clear();
@@ -1740,7 +743,7 @@ void MainWindow::on_ChannelWheel_valueChanged(int arg1)
     // Not a channel in this map (below the first one, or a gap like broadcast
     // 37): carry on to the next real channel in the direction it was moving.
     // At the bottom end, snap back without retuning.
-    if (!channel_numbers.contains(arg1)) {
+    if (!channel_map.contains(arg1)) {
         int dir = (arg1 >= wheel_last_value) ? 1 : -1;
         int target = next_valid_channel(arg1, dir, false);
         if (target < 0) target = next_valid_channel(arg1, -dir, false);
@@ -1919,21 +922,6 @@ void MainWindow::update_plp_ui(const TunerSnapshot &snap)
     ui->PLPList->blockSignals(false);
 }
 
-QString MainWindow::get_local_ip_address() {
-    QUdpSocket socket;
-    socket.connectToHost(QHostAddress(current_device_ip), 65001);
-    if (socket.waitForConnected(1000)) {
-        QHostAddress addr = socket.localAddress();
-        if (addr.protocol() == QAbstractSocket::IPv6Protocol) {
-            bool success;
-            quint32 ipv4_int = addr.toIPv4Address(&success);
-            if (success) return QHostAddress(ipv4_int).toString();
-        }
-        return addr.toString();
-    }
-    return "";
-}
-
 // Finds VLC: a location you picked before, then PATH, then (on Windows) the
 // folder VLC's installer records in the registry and the usual Program Files
 // folders. If none work, asks you to point to it once and remembers that.
@@ -1979,33 +967,6 @@ QString MainWindow::find_vlc()
     return picked;
 }
 
-// hdhomerun_config, for Scan's fallback: on PATH, or (Windows) where
-// SiliconDust's installer puts it. Empty if it isn't installed.
-QString MainWindow::find_hdhomerun_config()
-{
-    QString found = QStandardPaths::findExecutable("hdhomerun_config");
-#ifdef Q_OS_WIN
-    if (found.isEmpty()) {
-        for (const char *env : { "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432" }) {
-            QString c = qEnvironmentVariable(env) + "/Silicondust/HDHomeRun/hdhomerun_config.exe";
-            if (!qEnvironmentVariable(env).isEmpty() && QFileInfo(c).isExecutable()) return QDir::cleanPath(c);
-        }
-    }
-#endif
-    return found;
-}
-
-int MainWindow::get_free_port() {
-    QUdpSocket socket;
-    // QHostAddress(...) spelled out: a bare enum is ambiguous between two bind() overloads in Qt 5
-    if (socket.bind(QHostAddress(QHostAddress::AnyIPv4), 0)) {
-        int port = socket.localPort();
-        socket.close();
-        return port;
-    }
-    return -1;
-}
-
 void MainWindow::on_ViewButton_clicked()
 {
     if (current_device_ip.isEmpty()) return;
@@ -2038,8 +999,8 @@ void MainWindow::on_ViewButton_clicked()
         return;
     }
 
-    QString local_ip = get_local_ip_address();
-    int port = get_free_port();
+    QString local_ip = local_ip_toward(current_device_ip);
+    int port = free_udp_port();
     if (local_ip.isEmpty() || port < 0) {
         ui->statusbar->showMessage("Network Error.");
         return;
@@ -2157,7 +1118,7 @@ void MainWindow::perform_seek(int direction) {
     if (ui_busy()) return;
     on_StopButton_clicked();
     if (!active_device) return;
-    if (channel_numbers.isEmpty()) {
+    if (channel_map.isEmpty()) {
         ui->statusbar->showMessage("No channel list for this channel map; can't seek.");
         return;
     }
@@ -2176,7 +1137,7 @@ void MainWindow::perform_seek(int direction) {
     // Step through the channels of the current map, wrapping at either end
     int current_channel = ui->ChannelWheel->value();
     if (current_channel == 0) {
-        current_channel = (direction > 0) ? channel_numbers.first() : channel_numbers.last();
+        current_channel = (direction > 0) ? channel_map.numbers().first() : channel_map.numbers().last();
     } else {
         current_channel = next_valid_channel(current_channel, direction, true);
     }
@@ -2287,7 +1248,7 @@ void MainWindow::handle_status_snapshot(TunerSnapshot snap)
     if (poll_tune_generation != tune_generation) return;
     if (is_seeking) return;
 
-    last_snapshot = snap;
+    if (capture) capture->status_update(snap);   // a 3.0 capture watches for signal drops
     if (!snap.ok) return;
 
     const struct hdhomerun_tuner_status_t &status = snap.status;
@@ -2319,7 +1280,7 @@ void MainWindow::handle_status_snapshot(TunerSnapshot snap)
     bool ok;
     for (const QString &part : parts) {
         int val = part.toInt(&ok);
-        if (ok && channel_numbers.contains(val)) { ch_num = val; break; }
+        if (ok && channel_map.contains(val)) { ch_num = val; break; }
         long freq = part.toLong(&ok);
         if (ok && freq > 1000000) { ch_num = frequency_to_channel(freq); break; }
     }
@@ -2442,19 +1403,6 @@ void MainWindow::update_stream_ids(const TunerSnapshot &snap, bool is_atsc3)
         ui->SLTBSIDBox->setStyleSheet(warn);
         ui->SLTBSIDBox->setToolTip(tip);
     }
-}
-
-// Program number from one streaminfo line, matching the TUI's parser:
-//   ATSC 1.0  "3: 4.1 WABC-HD"  or  "program 3: ..."   -> "3"
-//   ATSC 3.0  "program=5001 vchannel=... plp=0"         -> "5001"
-// Anything else (tsid=, bsid=, blank) -> empty.
-QString MainWindow::program_number_from_line(const QString &line)
-{
-    QString t = line.trimmed();
-    if (t.startsWith("program=")) return t.mid(8).section(' ', 0, 0).trimmed();
-    if (t.startsWith("program ")) return t.mid(8).section(' ', 0, 0).section(':', 0, 0).trimmed();
-    if (!t.isEmpty() && t[0].isDigit() && t.contains(':')) return t.section(' ', 0, 0).section(':', 0, 0).trimmed();
-    return QString();
 }
 
 void MainWindow::update_programs_list(const QString &info_str)

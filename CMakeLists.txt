@@ -87,21 +87,81 @@ else()
     message(STATUS "libhdhomerun: using system library ${HDHOMERUN_LIBRARY}")
 endif()
 
+# --- hdhr_core ---
+# The code shared by the HDHomeRun Qt tools, with no UI in it: status
+# polling, channel maps, device discovery, captures (ATSC 1.0 TS and ATSC 3.0
+# DBG/PCAP with restarts), the shared TUI/RENDER L1 parser, and libhdhomerun
+# itself when it's built from a local clone.
+add_library(hdhr_core STATIC
+        core/hdhr_common.cpp
+        core/hdhr_common.h
+        core/status_poller.cpp
+        core/status_poller.h
+        core/channel_map.cpp
+        core/channel_map.h
+        core/discovery.cpp
+        core/discovery.h
+        core/capture_session.cpp
+        core/capture_session.h
+        # Shared L1 parser files from the TUI / RENDER (use unchanged)
+        core/l1_detail_parser.c
+        core/l1_detail_parser.h
+        core/atsc3_tables.h
+        core/l1_details.c
+        core/l1_details.h
+        # libhdhomerun implementation of the tuner calls l1_details.c needs
+        core/tuner_qui.c
+        core/tuner.h
+        ${HDHOMERUN_SRCS}
+)
+
+target_include_directories(hdhr_core PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/core
+    ${HDHOMERUN_INCLUDE_DIR}
+)
+
+target_link_libraries(hdhr_core PUBLIC
+    Qt${QT_VERSION_MAJOR}::Core
+    Qt${QT_VERSION_MAJOR}::Network
+)
+
+# System libhdhomerun (when not building it from a local libhdhomerun/ folder)
+if(HDHOMERUN_LIBRARY)
+    target_link_libraries(hdhr_core PUBLIC ${HDHOMERUN_LIBRARY})
+endif()
+
+# Linux requires linking against Realtime library (rt) for clock_gettime
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_libraries(hdhr_core PUBLIC rt)
+endif()
+
+# The L1 parser uses pow/log10/isnan (LDM SNR math), which need libm on Unix
+if(UNIX AND NOT APPLE)
+    target_link_libraries(hdhr_core PUBLIC m)
+endif()
+
+# Windows: Winsock, adapter list and random numbers (libhdhomerun uses all
+# three); and in the C++ files, keep <windows.h> lean and without min/max
+# macros. PUBLIC, so every program built on hdhr_core gets the same settings.
+if(WIN32)
+    target_link_libraries(hdhr_core PUBLIC ws2_32 iphlpapi bcrypt)
+    # Wide-character Windows APIs, as in Visual Studio projects: libhdhomerun's
+    # registry code passes UTF-16 strings to RegOpenKeyEx and friends, which
+    # newer GCC (14+) rejects as an error without this.
+    target_compile_definitions(hdhr_core PUBLIC UNICODE _UNICODE)
+    # C++ files only: in libhdhomerun's C files, WIN32_LEAN_AND_MEAN would
+    # stop <windows.h> including bcrypt.h, which hdhomerun_os_windows.c needs.
+    target_compile_definitions(hdhr_core PUBLIC
+        $<$<COMPILE_LANGUAGE:CXX>:WIN32_LEAN_AND_MEAN>
+        $<$<COMPILE_LANGUAGE:CXX>:NOMINMAX>)
+endif()
+
+# --- HDHomeRun-QUI ---
 set(PROJECT_SOURCES
         main.cpp
         mainwindow.cpp
         mainwindow.h
         mainwindow.ui
-        # Shared L1 parser files from the TUI / RENDER (use unchanged)
-        l1_detail_parser.c
-        l1_detail_parser.h
-        atsc3_tables.h
-        l1_details.c
-        l1_details.h
-        # QUI's libhdhomerun implementation of the tuner calls l1_details.c needs
-        tuner_qui.c
-        tuner.h
-        ${HDHOMERUN_SRCS}
 )
 
 if(QT_VERSION_MAJOR EQUAL 6)
@@ -118,39 +178,13 @@ endif()
 target_compile_definitions(HDHomeRun-QUI PRIVATE QUI_VERSION="${PROJECT_VERSION}")
 
 target_link_libraries(HDHomeRun-QUI PRIVATE
+    hdhr_core
     Qt${QT_VERSION_MAJOR}::Widgets
-    Qt${QT_VERSION_MAJOR}::Network
 )
 
 target_include_directories(HDHomeRun-QUI PRIVATE
-    ${HDHOMERUN_INCLUDE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}
 )
-
-# System libhdhomerun (when not building it from a local libhdhomerun/ folder)
-if(HDHOMERUN_LIBRARY)
-    target_link_libraries(HDHomeRun-QUI PRIVATE ${HDHOMERUN_LIBRARY})
-endif()
-
-# Linux requires linking against Realtime library (rt) for clock_gettime
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    target_link_libraries(HDHomeRun-QUI PRIVATE rt)
-endif()
-
-# Windows: Winsock, adapter list and random numbers (libhdhomerun uses all
-# three); and in the C++ files, keep <windows.h> lean and without min/max macros.
-if(WIN32)
-    target_link_libraries(HDHomeRun-QUI PRIVATE ws2_32 iphlpapi bcrypt)
-    # Wide-character Windows APIs, as in Visual Studio projects: libhdhomerun's
-    # registry code passes UTF-16 strings to RegOpenKeyEx and friends, which
-    # newer GCC (14+) rejects as an error without this.
-    target_compile_definitions(HDHomeRun-QUI PRIVATE UNICODE _UNICODE)
-    # C++ files only: in libhdhomerun's C files, WIN32_LEAN_AND_MEAN would
-    # stop <windows.h> including bcrypt.h, which hdhomerun_os_windows.c needs.
-    target_compile_definitions(HDHomeRun-QUI PRIVATE
-        $<$<COMPILE_LANGUAGE:CXX>:WIN32_LEAN_AND_MEAN>
-        $<$<COMPILE_LANGUAGE:CXX>:NOMINMAX>)
-endif()
 
 # A static Qt 5 (as MXE builds for Windows) needs its plugins linked in by
 # hand: the Windows platform plugin, and the native Windows style if present.
@@ -166,11 +200,6 @@ if(WIN32 AND QT_VERSION_MAJOR EQUAL 5)
             target_compile_definitions(HDHomeRun-QUI PRIVATE QUI_IMPORT_VISTA_STYLE)
         endif()
     endif()
-endif()
-
-# The L1 parser uses pow/log10/isnan (LDM SNR math), which need libm on Unix
-if(UNIX AND NOT APPLE)
-    target_link_libraries(HDHomeRun-QUI PRIVATE m)
 endif()
 
 set_target_properties(HDHomeRun-QUI PROPERTIES
