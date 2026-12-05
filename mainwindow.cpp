@@ -50,11 +50,12 @@
 #include <functional>
 #include <memory>
 
-// The shared TUI/RENDER L1 files, for the L1 Info window
+// The shared TUI/RENDER L1 files, for the L1 Info window, and the TUI's
+// tuner layer, for USB tuners
 extern "C" {
 #include "l1_details.h"
-}
 #include "tuner.h"
+}
 
 // Define specific constant if not in header
 #ifndef MAX_DISPLAY_LINES
@@ -95,6 +96,7 @@ MainWindow::MainWindow(QWidget *parent)
     poller = new StatusPoller;          // no parent: it moves to poller_thread
     poller->moveToThread(poller_thread);
     connect(poller, &StatusPoller::snapshot_ready, this, &MainWindow::handle_status_snapshot);
+    connect(poller, &StatusPoller::usb_device_opened, this, &MainWindow::handle_usb_opened);
     poller_thread->start();
 
     status_timer = new QTimer(this);
@@ -313,7 +315,7 @@ void MainWindow::on_SaveButton_clicked()
         return;
     }
 
-    if (!active_device) return;
+    if (!tuner_selected()) return;
 
     bool duration_ok = false;
     int duration = ui->DurationBox->text().toInt(&duration_ok);
@@ -328,8 +330,8 @@ void MainWindow::on_SaveButton_clicked()
     stop_view();
 
     struct hdhomerun_tuner_status_t status;
-    char *raw_s;
-    if (hdhomerun_device_get_tuner_status(active_device, &raw_s, &status) <= 0) {
+    QByteArray raw;
+    if (!read_status_now(&status, &raw)) {
         ui->statusbar->showMessage("Error reading status.");
         return;
     }
@@ -346,10 +348,17 @@ void MainWindow::on_SaveButton_clicked()
     req.original_channel = QString::fromUtf8(status.channel);
     req.atsc3 = QString(status.lock_str).contains("atsc3");
     req.channel_map = channel_map;
+    if (is_usb()) {
+        req.device_ip.clear();
+        req.usb_adapter = current_usb_adapter;
+        req.usb_host = poller;
+    }
 
     if (req.atsc3) {
-        // PCAP formats are offered on models that report dBm
-        if (ui->A3SaveTypeBox->isVisible()) {
+        if (is_usb()) {
+            req.atsc3_format = "alp-pcap";   // all a USB tuner captures for 3.0
+        } else if (ui->A3SaveTypeBox->isVisible()) {
+            // PCAP formats are offered on models that report dBm
             QString txt = ui->A3SaveTypeBox->currentText();
             if (txt == "ALP PCAP") req.atsc3_format = "alp-pcap";
             else if (txt == "IPv4 PCAP") req.atsc3_format = "ipv4-pcap";
@@ -449,7 +458,7 @@ void MainWindow::set_ui_enabled(bool enabled) {
     if(ui->PLPList) ui->PLPList->setEnabled(enabled);
     if(ui->DurationBox) ui->DurationBox->setEnabled(enabled);
     if(ui->RestartCheckbox) ui->RestartCheckbox->setEnabled(enabled);
-    if(ui->A3SaveTypeBox) ui->A3SaveTypeBox->setEnabled(enabled);
+    if(ui->A3SaveTypeBox) ui->A3SaveTypeBox->setEnabled(enabled && !is_usb());   // USB: ALP pcap only
 }
 
 // =========================================================
@@ -469,6 +478,7 @@ void MainWindow::forget_current_device(bool clear_list)
         StatusPoller *p = poller;
         QMetaObject::invokeMethod(poller, [p, gen]() { p->set_device(QString(), 0, gen); }, Qt::QueuedConnection);
     }
+    current_usb_adapter = -1;
     if (clear_list) ui->DeviceList->clear();
     clear_tuned_channel_info();
 }
@@ -509,7 +519,10 @@ void MainWindow::on_ScanButton_clicked()
                            [this](const QList<FoundDevice> &found) {
         int tuners = 0, missing = 0;
         for (const FoundDevice &d : found) {
-            if (d.tuner_count > 0) {
+            if (d.usb_adapter >= 0) {
+                add_usb_tuner(d);
+                tuners++;
+            } else if (d.tuner_count > 0) {
                 add_device_tuners(d.ip, d.device_id, d.tuner_count, d.remembered, d.discovered);
                 tuners += d.tuner_count;
             } else {
@@ -523,6 +536,69 @@ void MainWindow::on_ScanButton_clicked()
         ui->statusbar->showMessage(msg);
         select_first_tuner();
     });
+}
+
+// A USB tuner (cxd28xx). Same item roles as add_device_tuners(), with no
+// address (UserRole), the adapter number as the tuner (+1), its name as the
+// device ID (+2), and +5 marking it as USB.
+void MainWindow::add_usb_tuner(const FoundDevice &d)
+{
+    QListWidgetItem *item = new QListWidgetItem(d.device_id);
+    item->setData(Qt::UserRole, QString());
+    item->setData(Qt::UserRole + 1, d.usb_adapter);
+    item->setData(Qt::UserRole + 2, d.device_id);
+    item->setData(Qt::UserRole + 3, false);
+    item->setData(Qt::UserRole + 4, true);
+    item->setData(Qt::UserRole + 5, true);
+    item->setToolTip(d.usb_title);
+    ui->DeviceList->addItem(item);
+}
+
+void MainWindow::handle_usb_opened(bool ok, bool read_only)
+{
+    if (!is_usb()) return;
+    if (!ok) {
+        ui->statusbar->showMessage(QString("Couldn't open %1 (/dev/dvb/adapter%2).")
+                                   .arg(current_device_id).arg(current_usb_adapter));
+    } else if (read_only) {
+        ui->statusbar->showMessage(QString("%1 is in use by another program: showing its status only.")
+                                   .arg(current_device_id));
+    }
+}
+
+// Tunes the selected tuner to a channel spec ("auto:33", "atsc3:25:0+1").
+void MainWindow::tune_channel(const QString &spec)
+{
+    if (is_usb()) {
+        QByteArray s = spec.toUtf8();
+        int r = -1;
+        poller->with_usb_tuner([&s, &r](struct tuner *t) { r = tuner_set_channel(t, s.constData()); });
+        if (r <= 0) {
+            // Usually another program (alp-capture, ...) holds the tuner
+            ui->statusbar->showMessage(QString("Couldn't tune %1 to %2; is another program using it?")
+                                       .arg(current_device_id, spec));
+        }
+    } else if (active_device) {
+        hdhomerun_device_set_tuner_channel(active_device, spec.toStdString().c_str());
+    }
+}
+
+// The selected tuner's status right now, as the HDHomeRun reports it (a USB
+// tuner's is converted by the status poller). For Save and seek.
+bool MainWindow::read_status_now(struct hdhomerun_tuner_status_t *status, QByteArray *raw)
+{
+    if (is_usb()) {
+        TunerSnapshot snap;
+        if (!poller->usb_status_now(&snap)) return false;
+        *status = snap.status;
+        *raw = snap.raw_status.toUtf8();
+        return true;
+    }
+    if (!active_device) return false;
+    char *raw_s = NULL;
+    if (hdhomerun_device_get_tuner_status(active_device, &raw_s, status) <= 0) return false;
+    *raw = QByteArray(raw_s ? raw_s : "");
+    return true;
 }
 
 void MainWindow::add_device_tuners(const QString &ip, const QString &device_id, int tuner_count,
@@ -689,10 +765,24 @@ void MainWindow::on_DeviceList_itemClicked(QListWidgetItem *item)
     current_device_ip = item->data(Qt::UserRole).toString();
     current_tuner_index = item->data(Qt::UserRole + 1).toInt();
     current_device_id = item->data(Qt::UserRole + 2).toString();
+    current_usb_adapter = item->data(Qt::UserRole + 5).toBool() ? current_tuner_index : -1;
 
-    ui->statusbar->showMessage(QString("Selected: %1-%2").arg(current_device_id).arg(current_tuner_index));
-
-    create_persistent_connection();
+    if (is_usb()) {
+        // Opened by the status poller's thread (point_poller_at_current_device)
+        ui->statusbar->showMessage(QString("Selected: %1").arg(current_device_id));
+        populate_channel_maps();   // just the US plan
+        clear_tuned_channel_info();
+        set_wheel_silently(0);
+        if (ui->A3SaveTypeBox) {
+            int alp = ui->A3SaveTypeBox->findText("ALP PCAP");
+            if (alp >= 0) ui->A3SaveTypeBox->setCurrentIndex(alp);
+            ui->A3SaveTypeBox->setEnabled(false);
+        }
+    } else {
+        ui->statusbar->showMessage(QString("Selected: %1-%2").arg(current_device_id).arg(current_tuner_index));
+        if (ui->A3SaveTypeBox) ui->A3SaveTypeBox->setEnabled(true);
+        create_persistent_connection();
+    }
 
     if (active_device) {
         populate_channel_maps();   // the maps this device supports
@@ -718,7 +808,8 @@ void MainWindow::on_DeviceList_itemClicked(QListWidgetItem *item)
 // four US maps if the device doesn't say.
 void MainWindow::populate_channel_maps()
 {
-    QStringList maps = ChannelMap::supported_maps(active_device);
+    // A USB tuner has no channel maps of its own: the US plan, as in the TUI
+    QStringList maps = is_usb() ? QStringList{"us-bcast"} : ChannelMap::supported_maps(active_device);
     QString current = ui->BroadcastMapBox->currentText();
     ui->BroadcastMapBox->blockSignals(true);
     ui->BroadcastMapBox->clear();
@@ -758,10 +849,9 @@ void MainWindow::on_ChannelWheel_valueChanged(int arg1)
 
     on_StopButton_clicked();
 
-    if (!active_device) return;
+    if (!tuner_selected()) return;
 
-    QString channel_cmd = QString("auto:%1").arg(arg1);
-    hdhomerun_device_set_tuner_channel(active_device, channel_cmd.toStdString().c_str());
+    tune_channel(QString("auto:%1").arg(arg1));
 
     clear_tuned_channel_info();
 
@@ -792,7 +882,7 @@ void MainWindow::on_ProgramBox_activated(int index) {
 void MainWindow::on_PLPList_itemChanged(QListWidgetItem *item)
 {
     Q_UNUSED(item);   // we rebuild the PLP selection from the whole list
-    if (!active_device) return;
+    if (!tuner_selected()) return;
     plp_user_change_ms = QDateTime::currentMSecsSinceEpoch();   // see update_plp_ui()
     if (last_plp_freq.isEmpty()) return;
 
@@ -807,7 +897,7 @@ void MainWindow::on_PLPList_itemChanged(QListWidgetItem *item)
     if (!selected_plps.isEmpty()) {
         QString cmd = QString("atsc3:%1:%2").arg(last_plp_freq).arg(selected_plps.join("+"));
         qDebug() << "PLP Update:" << cmd;
-        hdhomerun_device_set_tuner_channel(active_device, cmd.toStdString().c_str());
+        tune_channel(cmd);
         tune_generation++;   // a reading from before this change would be stale
     }
 }
@@ -969,6 +1059,11 @@ QString MainWindow::find_vlc()
 
 void MainWindow::on_ViewButton_clicked()
 {
+    if (is_usb()) {
+        // ATSC 3.0 video isn't MPEG-TS, and this tuner can't stream to VLC
+        ui->statusbar->showMessage("Live viewing is not supported on this tuner.");
+        return;
+    }
     if (current_device_ip.isEmpty()) return;
     on_StopButton_clicked();
 
@@ -1117,7 +1212,7 @@ void MainWindow::on_SeekDownButton_clicked() { perform_seek(-1); }
 void MainWindow::perform_seek(int direction) {
     if (ui_busy()) return;
     on_StopButton_clicked();
-    if (!active_device) return;
+    if (!tuner_selected()) return;
     if (channel_map.isEmpty()) {
         ui->statusbar->showMessage("No channel list for this channel map; can't seek.");
         return;
@@ -1147,7 +1242,7 @@ void MainWindow::perform_seek(int direction) {
     bool cancelled = false;
 
     while (true) {
-        if (seek_cancel_requested || !active_device) { cancelled = true; break; }
+        if (seek_cancel_requested || !tuner_selected()) { cancelled = true; break; }
 
         if (!first_loop) {
             current_channel = next_valid_channel(current_channel, direction, true);
@@ -1161,17 +1256,18 @@ void MainWindow::perform_seek(int direction) {
 
         QString cmd = QString("auto:%1").arg(current_channel);
         ui->statusbar->showMessage(QString("Seeking... Checking %1").arg(current_channel));
-        hdhomerun_device_set_tuner_channel(active_device, cmd.toStdString().c_str());
+        tune_channel(cmd);
 
         set_wheel_silently(current_channel);
 
         bool locked = false;
         for (int i = 0; i < 25; i++) {
-            if (seek_cancel_requested || !active_device) break;
+            if (seek_cancel_requested || !tuner_selected()) break;
 
             struct hdhomerun_tuner_status_t status;
-            char *raw_s = NULL;
-            if (hdhomerun_device_get_tuner_status(active_device, &raw_s, &status) > 0) {
+            QByteArray raw;
+            if (read_status_now(&status, &raw)) {
+                const char *raw_s = raw.constData();
 
                 long rssi = parse_db_value(raw_s, "ss=");
                 long snr = parse_db_value(raw_s, "snq=");
@@ -1228,6 +1324,15 @@ void MainWindow::request_status_poll()
 
 void MainWindow::point_poller_at_current_device()
 {
+    if (is_usb()) {
+        device_generation++;
+        int adapter = current_usb_adapter;
+        int gen = device_generation;
+        StatusPoller *p = poller;
+        QMetaObject::invokeMethod(poller, [p, adapter, gen]() { p->set_usb_device(adapter, gen); },
+                                  Qt::QueuedConnection);
+        return;
+    }
     device_generation++;
     QString dev = device_connect_string();
     int tuner = current_tuner_index;
@@ -1433,8 +1538,16 @@ void MainWindow::update_programs_list(const QString &info_str)
 }
 
 void MainWindow::on_PLPCopyButton_clicked() {
-    if (!active_device) return;
-    QString plpinfo = read_tuner_var(active_device, current_tuner_index, "plpinfo");
+    if (!tuner_selected()) return;
+    QString plpinfo;
+    if (is_usb()) {
+        poller->with_usb_tuner([&plpinfo](struct tuner *t) {
+            const char *s = NULL;
+            if (tuner_get_plpinfo(t, &s) > 0 && s) plpinfo = QString::fromUtf8(s);
+        });
+    } else {
+        plpinfo = read_tuner_var(active_device, current_tuner_index, "plpinfo");
+    }
     if (plpinfo.isEmpty()) {
         ui->statusbar->showMessage("Couldn't read PLP info from the tuner.");
         return;
@@ -1451,7 +1564,7 @@ void MainWindow::on_L1CopyButton_clicked() {
     ui->statusbar->showMessage("L1 String copied to clipboard.");
 }
 void MainWindow::on_L1InfoButton_clicked() {
-    if (!active_device) {
+    if (!tuner_selected()) {
         QMessageBox::warning(this, "L1 Detail Info", "Not connected to a tuner.");
         return;
     }
@@ -1463,20 +1576,29 @@ void MainWindow::on_L1InfoButton_clicked() {
         return;
     }
 
-    // Use a fresh connection for this, like the status and save threads do.
-    struct hdhomerun_device_t *l1_dev =
-        hdhomerun_device_create_from_str(device_connect_string().toUtf8().constData(), NULL);
-    if (!l1_dev) {
-        free_l1_detail_info(detail_info);
-        QMessageBox::warning(this, "L1 Detail Info", "Couldn't open a connection to the tuner.");
-        return;
+    int rc = -1;
+    if (is_usb()) {
+        // On the status poller's thread, which has the USB tuner open
+        poller->with_usb_tuner([&rc, detail_info](struct tuner *t) {
+            rc = collect_atsc3_details(t, detail_info);
+        });
+    } else {
+        // A fresh connection, like the status and save threads use, through
+        // the tuner layer (tuner_qui.c) that l1_details.c is written for
+        struct tuner_info info;
+        memset(&info, 0, sizeof(info));
+        info.kind = TUNER_KIND_HDHR;
+        info.tuner_index = current_tuner_index;
+        snprintf(info.addr, sizeof(info.addr), "%s", device_connect_string().toUtf8().constData());
+        struct tuner *t = tuner_open(&info);
+        if (!t) {
+            free_l1_detail_info(detail_info);
+            QMessageBox::warning(this, "L1 Detail Info", "Couldn't open a connection to the tuner.");
+            return;
+        }
+        rc = collect_atsc3_details(t, detail_info);
+        tuner_close(t);
     }
-    hdhomerun_device_set_tuner(l1_dev, current_tuner_index);
-    struct tuner t = { l1_dev, current_tuner_index };
-
-    int rc = collect_atsc3_details(&t, detail_info);
-    hdhomerun_device_destroy(l1_dev);
-    l1_dev = nullptr;
     if (rc != 0 || detail_info->line_count == 0) {
         free_l1_detail_info(detail_info);
         QMessageBox::warning(this, "L1 Detail Info",

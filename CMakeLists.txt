@@ -90,8 +90,8 @@ endif()
 # --- hdhr_core ---
 # The code shared by the HDHomeRun Qt tools, with no UI in it: status
 # polling, channel maps, device discovery, captures (ATSC 1.0 TS and ATSC 3.0
-# DBG/PCAP with restarts), the shared TUI/RENDER L1 parser, and libhdhomerun
-# itself when it's built from a local clone.
+# DBG/PCAP with restarts), the shared TUI/RENDER L1 parser, the TUI's tuner
+# layer (USB tuners), and libhdhomerun itself when it's built from a local clone.
 add_library(hdhr_core STATIC
         core/hdhr_common.cpp
         core/hdhr_common.h
@@ -109,11 +109,22 @@ add_library(hdhr_core STATIC
         core/atsc3_tables.h
         core/l1_details.c
         core/l1_details.h
-        # libhdhomerun implementation of the tuner calls l1_details.c needs
-        core/tuner_qui.c
+        # The TUI's tuner layer (use unchanged), for USB tuners and for
+        # l1_details.c; tuner_qui.c is the QUI's HDHomeRun backend for it
+        core/tuner.c
         core/tuner.h
+        core/tuner_qui.c
         ${HDHOMERUN_SRCS}
 )
+
+# USB tuners on the cxd28xx driver (e.g. the HDTV Mate) are Linux only:
+# tuner_cxd28xx.c is the TUI's backend for them (use unchanged); elsewhere a
+# stand-in that finds none.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_sources(hdhr_core PRIVATE core/tuner_cxd28xx.c core/alp_raw.h)
+else()
+    target_sources(hdhr_core PRIVATE core/tuner_cxd28xx_none.c)
+endif()
 
 target_include_directories(hdhr_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/core

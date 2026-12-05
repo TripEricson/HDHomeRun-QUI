@@ -12,6 +12,7 @@ It runs on Linux and Windows (7 and newer), and should build on other systems th
 - Finds HDHomeRun devices on the network automatically, and can add a device by IP address for ones that discovery can't reach, such as a device on another subnet.
 - Addresses added by IP are remembered and re-added after every scan. Right-click one in the device list to forget it.
 - Uses the channel maps each device supports. Channel stepping and seek follow the selected map (broadcast stops at channel 36).
+- On Linux, also lists USB tuners on the cxd28xx driver, such as the GT Media/Zenview HDTV Mate, as the HDHomeRun TUI does (see [USB tuners](#usb-tuners-linux)).
 
 **Signal**
 - Signal strength, signal quality and symbol quality, with dBm and dB values on models that report them.
@@ -27,6 +28,16 @@ It runs on Linux and Windows (7 and newer), and should build on other systems th
   - ATSC 3.0: a debug capture (`.dbg`), or ALP or IPv4 PCAP (`.pcap`) on models that support them. A `.txt` file with the same name holds the PLP info, IDs, L1 details and raw L1 string, the same file the TUI saves.
 - **Restart on Error** discards a capture as soon as an error is detected and starts again, until a clean capture finishes or you press Stop.
 - Files are named as in the TUI, e.g. `rf33-bsid1234-p0p1-20261114-153000.pcap` or `rf33-tsid1234-20261114-153000.ts`, and saved to your Downloads folder unless you choose another with **Folder**.
+
+## USB tuners (Linux)
+
+USB tuners based on the Sony CXD28xx chips, such as the GT Media/Zenview HDTV Mate, need the out-of-tree cxd28xx driver with raw ALP support from [TripEricson/cxd28xx](https://github.com/TripEricson/cxd28xx), a fork of [majortom9/cxd28xx](https://github.com/majortom9/cxd28xx) that adds the `/dev/alpraw` device. See that repo's README for setup, including the udev rule. The program uses `/dev/dvb` and `/dev/alpraw`. If no such tuner is present, it simply doesn't list one.
+
+These tuners appear at the top of the device list as `GTMedia-0` and so on, and work as in the TUI:
+- Tuning, seek, signal levels (dBm and dB), the PLP list with PLP selection, and L1 details work as on an HDHomeRun.
+- **Save** makes a transport stream on ATSC 1.0 and an ALP pcap on ATSC 3.0, with the same file names, details `.txt` and Restart on Error.
+- There's no program list, no TSID or SLT BSID, and no **View**: the tuner doesn't report them, and ATSC 3.0 video isn't MPEG-TS.
+- If another program (`alp-capture`, for example) is already tuning it, the tuner's status is shown, but it can't be tuned from here.
 
 ## Keyboard shortcuts
 
@@ -101,7 +112,7 @@ The program is `build-win/HDHomeRun-QUI.exe`.
 ## Source layout
 
 - `main.cpp`, `mainwindow.*` — the QUI's window.
-- `core/` — **hdhr_core**, the code that doesn't depend on the window, built as a library so other tools can share it: status polling, channel maps, device discovery, and captures (ATSC 1.0 transport streams and ATSC 3.0 DBG/PCAP, with the TUI's file names, the details `.txt` and Restart on Error). It also holds the L1 parser files shared with the TUI and RENDER.
+- `core/` — **hdhr_core**, the code that doesn't depend on the window, built as a library so other tools can share it: status polling, channel maps, device discovery, and captures (ATSC 1.0 transport streams and ATSC 3.0 DBG/PCAP, with the TUI's file names, the details `.txt` and Restart on Error). It also holds the files shared with the TUI: the L1 parser (also used by RENDER) and the TUI's tuner layer, which handles USB tuners. `tuner_qui.c` is the QUI's HDHomeRun backend for that layer, since the TUI's own uses POSIX sockets and doesn't build on Windows; `tuner_cxd28xx_none.c` stands in for the USB backend on systems other than Linux.
 
 ## Settings
 
@@ -114,7 +125,7 @@ The save folder, remembered IP addresses and VLC location are stored with Qt's s
 - The L1 parser and PLP bitrate calculation follow `l1dump.c` from [dtv-utils](https://github.com/drmpeg/dtv-utils) by Ron Economos, and `atsc3_tables.h` is copied from its `l1dump.h` (GPLv3)
 - Written with the help of Google Gemini and Anthropic Claude
 
-`core/l1_detail_parser.c/.h`, `core/l1_details.c/.h` and `core/atsc3_tables.h` are shared with the HDHomeRun TUI and RENDER and are used here unchanged.
+`core/l1_detail_parser.c/.h`, `core/l1_details.c/.h` and `core/atsc3_tables.h` are shared with the HDHomeRun TUI and RENDER, and `core/tuner.c/.h`, `core/tuner_cxd28xx.c` and `core/alp_raw.h` with the TUI; all are used here unchanged.
 
 ## License
 

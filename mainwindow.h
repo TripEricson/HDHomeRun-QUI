@@ -108,6 +108,18 @@ private:
     QString current_device_ip;
     int current_tuner_index;
 
+    // USB tuner (cxd28xx driver on Linux, e.g. the HDTV Mate) when >= 0: its
+    // /dev/dvb adapter number. The status poller's thread has it open (see
+    // StatusPoller); active_device is null then. As in the TUI, these have
+    // no program list, View or channel maps, and capture ALP pcap for 3.0.
+    int current_usb_adapter = -1;
+    bool is_usb() const { return current_usb_adapter >= 0; }
+    bool tuner_selected() const { return active_device || is_usb(); }
+    void tune_channel(const QString &spec);   // either kind of tuner
+    bool read_status_now(struct hdhomerun_tuner_status_t *status, QByteArray *raw);   // short wait
+    void add_usb_tuner(const FoundDevice &d);
+    void handle_usb_opened(bool ok, bool read_only);
+
     QString last_plp_freq;
 
     // Seek State

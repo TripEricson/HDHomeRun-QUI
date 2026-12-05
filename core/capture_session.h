@@ -4,7 +4,9 @@
  * One capture on one tuner, start to finish: ATSC 1.0 transport streams
  * (read on a worker thread) and ATSC 3.0 DBG/PCAP captures (over HTTP),
  * with the TUI's file names, the details .txt for 3.0, waiting for PLPs to
- * lock, and unlimited restarts on errors.
+ * lock, and unlimited restarts on errors. USB tuners on the cxd28xx driver
+ * (Linux) capture through the TUI's tuner layer instead: MPEG-TS for 1.0,
+ * ALP pcap for 3.0, read on a worker thread.
  * Part of hdhr_core, the code shared by the HDHomeRun Qt tools.
  *
  * A CaptureSession doesn't touch the UI: it reports through its signals,
@@ -70,6 +72,34 @@ private:
     std::atomic<bool> stop_requested;
 };
 
+// --- Worker for USB tuner captures (cxd28xx; the TUI's tuner layer):
+// MPEG-TS (ATSC 1.0) or ALP pcap (ATSC 3.0). Opens its own handle on the
+// tuner (read-only, since the status poller holds it), as the TUI's
+// capture code reads it: TS errors from the stream, and for ATSC 3.0 a
+// symbol quality below 100 counts as an error after the first 2 s. ---
+class UsbCaptureWorker : public QObject {
+    Q_OBJECT
+public:
+    explicit UsbCaptureWorker(int adapter, bool atsc3, QString filename, int duration, bool restart_on_err, QObject *parent = nullptr);
+    void request_stop();
+
+public slots:
+    void process();
+
+signals:
+    void finished(bool success, QString message);
+    void error_detected(QString filename);
+    void progress(int seconds_remaining);
+
+private:
+    int adapter;
+    bool atsc3;
+    QString file_name;
+    int duration_sec;
+    bool restart_enabled;
+    std::atomic<bool> stop_requested;
+};
+
 // --- What to capture ---
 struct CaptureRequest {
     QString device_ip;            // HTTP captures (3.0) need the address
@@ -90,6 +120,13 @@ struct CaptureRequest {
     QList<int> plps;              // PLPs to capture; empty = the ones locked when it starts
 
     ChannelMap channel_map;       // turns the frequency into "rfNN" for the file name
+
+    // USB tuner (cxd28xx): its /dev/dvb adapter number, and the status
+    // poller whose thread has it open (for PLP info, the .txt and retuning).
+    // ATSC 3.0 captures from it are always ALP pcap.
+    int usb_adapter = -1;
+    StatusPoller *usb_host = nullptr;
+    bool is_usb() const { return usb_adapter >= 0; }
 
     QString connect_string() const { return !device_ip.isEmpty() ? device_ip : device_id; }
 };
@@ -144,6 +181,9 @@ private:
     void restore_tuner_state();
     QString release_tuner_from_http();
     long get_stream_id_value(bool is_atsc3);
+    QString read_plpinfo();
+    QString read_streaminfo();
+    void start_worker(QObject *worker, bool atsc3_errors_restart);
     QString l1_sidecar_filename() const;
     void write_l1_sidecar();
     void remove_capture_files();
@@ -172,9 +212,10 @@ private:
     bool cached_is_pcap = false;
     int cached_duration = 30;
 
-    // ATSC 1.0
+    // ATSC 1.0 (HDHomeRun), and both standards on a USB tuner
     QThread *worker_thread = nullptr;
     SaveWorker *save_worker = nullptr;
+    UsbCaptureWorker *usb_worker = nullptr;
 };
 
 #endif // CAPTURE_SESSION_H

@@ -29,9 +29,32 @@
 #include <QStandardPaths>
 #include <cstdio>
 
+extern "C" {
+#include "tuner.h"
+}
+
+QList<FoundDevice> discover_usb_tuners()
+{
+    QList<FoundDevice> found;
+    struct tuner_info list[16];
+    int n = tuner_discover_local(list, 16);
+    for (int i = 0; i < n; i++) {
+        if (list[i].kind != TUNER_KIND_CXD28XX) continue;
+        FoundDevice d;
+        d.device_id = QString::fromUtf8(list[i].name);
+        d.tuner_count = 1;
+        d.discovered = true;
+        d.usb_adapter = list[i].tuner_index;
+        d.usb_title = QString::fromUtf8(list[i].title);
+        found.append(d);
+    }
+    return found;
+}
+
 QList<FoundDevice> discover_all_devices(const QStringList &remembered_ips)
 {
     QList<FoundDevice> found;
+    QList<FoundDevice> usb = discover_usb_tuners();
 
     struct hdhomerun_discover_t *ds = hdhomerun_discover_create(NULL);
     if (ds) {
@@ -113,7 +136,7 @@ QList<FoundDevice> discover_all_devices(const QStringList &remembered_ips)
         }
         found.append(d);
     }
-    return found;
+    return usb + found;
 }
 
 // Asks the device itself for its ID and tuner count, instead of guessing from

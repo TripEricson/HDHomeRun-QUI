@@ -1,8 +1,9 @@
 /*
  * discovery.h
  *
- * Finding HDHomeRun devices: broadcast discovery, the hdhomerun_config
- * fallback, single addresses, and the list of remembered addresses.
+ * Finding tuners: HDHomeRun devices (broadcast discovery, the
+ * hdhomerun_config fallback, single addresses, the remembered addresses)
+ * and, on Linux, USB tuners on the cxd28xx driver, as the TUI finds them.
  * Part of hdhr_core, the code shared by the HDHomeRun Qt tools.
  *
  * Everything here blocks on the network, so call it from a background
@@ -38,13 +39,22 @@ struct FoundDevice {
     int tuner_count = 0;          // 0 = a remembered address that didn't answer
     bool remembered = false;
     bool discovered = false;      // found by broadcast discovery
+    // USB tuner (cxd28xx driver, e.g. the HDTV Mate) when >= 0: its
+    // /dev/dvb adapter number. device_id is then its name ("GTMedia-0").
+    int usb_adapter = -1;
+    QString usb_title;            // e.g. "Tuner GTMedia-0 (/dev/dvb/adapter0, Sony CXD2878...)"
 };
+
+// USB tuners on the cxd28xx driver (/dev/dvb + /dev/alpraw), via the TUI's
+// tuner layer. Always empty on systems other than Linux.
+QList<FoundDevice> discover_usb_tuners();
 
 // Asks the device at ip for its ID and real tuner count. false if unreachable.
 bool detect_device(const QString &ip, QString *device_id_out, int *tuner_count_out);
 
-// Broadcast discovery, then the hdhomerun_config fallback, then the
-// remembered addresses (marked, or asked directly; tuner_count 0 if silent).
+// USB tuners first (as the TUI lists them), then broadcast discovery, the
+// hdhomerun_config fallback, and the remembered addresses (marked, or asked
+// directly; tuner_count 0 if silent).
 QList<FoundDevice> discover_all_devices(const QStringList &remembered_ips);
 
 // hdhomerun_config, for the discovery fallback: on PATH, or (Windows) where

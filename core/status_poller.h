@@ -28,6 +28,9 @@
 #include <QObject>
 #include <QMetaType>
 #include <cstring>
+#include <functional>
+
+struct tuner;   // a USB tuner, from the TUI's tuner layer (tuner.h)
 
 // --- One poll's worth of tuner data, copied out of libhdhomerun's buffers ---
 struct TunerSnapshot {
@@ -46,22 +49,42 @@ struct TunerSnapshot {
 Q_DECLARE_METATYPE(TunerSnapshot)
 
 // --- Status poller: runs in its own thread with its own device handle. Move
-// it to a QThread, then call set_device / poll through queued invocations. ---
+// it to a QThread, then call set_device / poll through queued invocations.
+//
+// For a USB tuner (cxd28xx), the poller's thread also owns the tuner itself:
+// that tuner's "auto" tuning (trying 8VSB, then ATSC 3.0) moves along as its
+// status is read, so tuning and status have to share one handle. Other
+// threads reach it through with_usb_tuner(). Its readings are turned into
+// the HDHomeRun's text formats, so the window shows both kinds alike. ---
 class StatusPoller : public QObject {
     Q_OBJECT
 public:
     explicit StatusPoller(QObject *parent = nullptr) : QObject(parent) {}
     ~StatusPoller();
 
+    // Runs fn on the poller's thread with the open USB tuner, and waits for
+    // it. false (fn not run) if no USB tuner is open. Call it from another
+    // thread (or the poller's own); fn must not wait on the caller's thread.
+    bool with_usb_tuner(const std::function<void(struct tuner *)> &fn);
+    // A reading from the USB tuner right now (as poll() would make), for
+    // loops like seek that can't wait for the next poll. false if none.
+    bool usb_status_now(TunerSnapshot *snap);
+
 public slots:
-    void set_device(QString dev_str, int tuner, int generation);
+    void set_device(QString dev_str, int tuner, int generation);   // HDHomeRun (empty: none)
+    void set_usb_device(int adapter, int generation);              // USB tuner /dev/dvb/adapterN
     void poll();
 
 signals:
     void snapshot_ready(TunerSnapshot snap);
+    void usb_device_opened(bool ok, bool read_only);   // after set_usb_device
 
 private:
+    void close_all();
+    void poll_usb(TunerSnapshot &snap);
+
     struct hdhomerun_device_t *device = nullptr;
+    struct tuner *usb = nullptr;
     int tuner_index = 0;
     int current_generation = 0;
 };
