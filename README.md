@@ -12,6 +12,7 @@ It runs on Linux and Windows (7 and newer), and should build on other systems th
 - Finds HDHomeRun devices on the network automatically, and can add a device by IP address for ones that discovery can't reach, such as a device on another subnet.
 - Addresses added by IP are remembered and re-added after every scan. Right-click one in the device list to forget it.
 - Uses the channel maps each device supports. Channel stepping and seek follow the selected map (broadcast stops at channel 36).
+- **Standard** beside the channel: Auto finds ATSC 1.0 or 3.0 as usual; ATSC 1.0 or ATSC 3.0 tunes the channel as that, skipping the search (useful for a station that's slow to lock). It's kept for each channel until the program closes or the channel map changes; seek uses it too.
 - On Linux, also lists USB tuners on the cxd28xx driver, such as the GT Media/Zenview HDTV Mate, as the HDHomeRun TUI does (see [USB tuners](#usb-tuners-linux)).
 
 **Signal**
@@ -84,6 +85,7 @@ Symbol quality comes from the count of uncorrected blocks (any rise counts as er
 | Space | Stop (viewing, a capture, or a seek) |
 | Ctrl+Left / Ctrl+Right | Seek down / up to the next channel with a signal |
 | Ctrl+Up / Ctrl+Down | Next / previous channel |
+| Ctrl+0 / Ctrl+1 / Ctrl+3 | Tune this channel as Auto / ATSC 1.0 / ATSC 3.0 |
 
 ## Building
 

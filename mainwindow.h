@@ -32,6 +32,7 @@
 #include "capture_session.h"
 
 #include <QMainWindow>
+#include <QHash>
 #include <QListWidgetItem>
 #include <QTimer>
 #include <QList>
@@ -148,6 +149,15 @@ private:
     // Drives the channel spinner, seek, and frequency -> channel conversion.
     ChannelMap channel_map;
     int wheel_last_value = 0;             // last value the spinner settled on
+    // The Standard drop-down: channels to tune as ATSC 1.0 or 3.0 instead of
+    // "auto", for this run only (not saved: the stations change with the
+    // place). Cleared when the channel map changes.
+    enum Standard { STD_AUTO, STD_ATSC1, STD_ATSC3 };
+    QHash<int, int> forced_standard;
+    QString forced_map;                   // the channel map they're for
+    QString spec_for(int channel) const;
+    void show_standard(int channel);
+    void set_standard(int standard);
     void rebuild_channel_list(const QString &channelmap);
     void populate_channel_maps();   // maps the device supports, from /sys/features
     int next_valid_channel(int from, int direction, bool wrap) const { return channel_map.next_channel(from, direction, wrap); }

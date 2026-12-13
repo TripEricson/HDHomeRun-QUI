@@ -142,6 +142,12 @@ MainWindow::MainWindow(QWidget *parent)
     ui->BroadcastMapBox->addItems({"us-bcast", "us-cable", "us-hrc", "us-irc"});
     rebuild_channel_list(ui->BroadcastMapBox->currentText());
 
+    ui->StandardBox->setToolTip("How this channel is tuned: Auto finds ATSC 1.0 or 3.0 (Ctrl+0),\n"
+                                "or tune it as ATSC 1.0 (Ctrl+1) or ATSC 3.0 (Ctrl+3).\n"
+                                "Kept for each channel until the program closes.");
+    connect(ui->StandardBox, QOverload<int>::of(&QComboBox::activated), this, [this](int index) { set_standard(index); });
+    show_standard(0);
+
     // Channel map / channel number, and seek down / seek up, all the same
     // width: the grid splits spare space evenly between those two columns
     // (columnstretch 0,1,1,0 in the .ui), and each gets the widest one's
@@ -193,6 +199,9 @@ MainWindow::MainWindow(QWidget *parent)
     add_shortcut(QKeySequence(Qt::CTRL | Qt::Key_Left),  [this](){ on_SeekDownButton_clicked(); });
     add_shortcut(QKeySequence(Qt::CTRL | Qt::Key_Up),    [this](){ ui->ChannelWheel->stepUp(); });
     add_shortcut(QKeySequence(Qt::CTRL | Qt::Key_Down),  [this](){ ui->ChannelWheel->stepDown(); });
+    add_shortcut(QKeySequence(Qt::CTRL | Qt::Key_0),     [this](){ set_standard(STD_AUTO); });
+    add_shortcut(QKeySequence(Qt::CTRL | Qt::Key_1),     [this](){ set_standard(STD_ATSC1); });
+    add_shortcut(QKeySequence(Qt::CTRL | Qt::Key_3),     [this](){ set_standard(STD_ATSC3); });
 
     // Stop stays live while busy: it stops a save or cancels a seek.
     QShortcut *stopKey = new QShortcut(QKeySequence(Qt::Key_Space), this);
@@ -276,6 +285,10 @@ struct hdhomerun_device_t* MainWindow::get_device_handle() { return active_devic
 // Loads a channel map (us-bcast, us-cable, ...) and fits the spinner to it.
 void MainWindow::rebuild_channel_list(const QString &channelmap) {
     channel_map.load(channelmap);
+    if (channelmap != forced_map) {       // other numbers, other frequencies
+        forced_standard.clear();
+        forced_map = channelmap;
+    }
 
     // Read the value first: setting a lower maximum clamps it (e.g. cable 120
     // would become broadcast 36), and the clamp must not retune the tuner.
@@ -294,6 +307,7 @@ void MainWindow::set_wheel_silently(int value) {
     ui->ChannelWheel->setValue(value);
     ui->ChannelWheel->blockSignals(false);
     wheel_last_value = value;
+    show_standard(value);
 }
 
 void MainWindow::colorize_bar(QProgressBar* bar, int value, long db_val, QString unit) {
@@ -456,6 +470,7 @@ void MainWindow::set_ui_enabled(bool enabled) {
     ui->ScanButton->setEnabled(enabled);
     ui->DeviceList->setEnabled(enabled);
     ui->ChannelWheel->setEnabled(enabled);
+    ui->StandardBox->setEnabled(enabled && ui->ChannelWheel->value() > 0);
     ui->ViewButton->setEnabled(enabled);
     ui->SeekUpButton->setEnabled(enabled);
     ui->SeekDownButton->setEnabled(enabled);
@@ -840,7 +855,7 @@ void MainWindow::on_BroadcastMapBox_currentTextChanged(const QString &arg1)
 
 void MainWindow::on_ChannelWheel_valueChanged(int arg1)
 {
-    if (arg1 == 0) { wheel_last_value = 0; return; }
+    if (arg1 == 0) { wheel_last_value = 0; show_standard(0); return; }
 
     // Not a channel in this map (below the first one, or a gap like broadcast
     // 37): carry on to the next real channel in the direction it was moving.
@@ -862,7 +877,8 @@ void MainWindow::on_ChannelWheel_valueChanged(int arg1)
 
     if (!tuner_selected()) return;
 
-    tune_channel(QString("auto:%1").arg(arg1));
+    show_standard(arg1);
+    tune_channel(spec_for(arg1));
 
     clear_tuned_channel_info();
 
@@ -1265,7 +1281,7 @@ void MainWindow::perform_seek(int direction) {
         }
         first_loop = false;
 
-        QString cmd = QString("auto:%1").arg(current_channel);
+        QString cmd = spec_for(current_channel);
         ui->statusbar->showMessage(QString("Seeking... Checking %1").arg(current_channel));
         tune_channel(cmd);
 
@@ -1683,4 +1699,39 @@ void MainWindow::on_L1InfoButton_clicked() {
     dialog->show();
     dialog->raise();
     dialog->activateWindow();
+}
+
+// ------------------------------------------------------------------ standard
+
+QString MainWindow::spec_for(int channel) const
+{
+    switch (forced_standard.value(channel, STD_AUTO)) {
+    case STD_ATSC1: return QString("8vsb:%1").arg(channel);
+    case STD_ATSC3: return QString("atsc3:%1").arg(channel);   // PLP 0, until others are ticked
+    default:        return QString("auto:%1").arg(channel);
+    }
+}
+
+// The drop-down and the channel field's colour, for this channel: green for
+// ATSC 3.0, lavender for ATSC 1.0 (as in QUI Collector), plain for Auto
+void MainWindow::show_standard(int channel)
+{
+    int std = channel > 0 ? forced_standard.value(channel, STD_AUTO) : STD_AUTO;
+    ui->StandardBox->setCurrentIndex(std);
+    ui->StandardBox->setEnabled(channel > 0 && ui->ChannelWheel->isEnabled());
+}
+
+// From the drop-down or Ctrl+0/1/3: set the current channel's standard and
+// retune it
+void MainWindow::set_standard(int standard)
+{
+    int ch = ui->ChannelWheel->value();
+    if (ch <= 0 || !ui->ChannelWheel->isEnabled()) {
+        show_standard(ch);
+        return;
+    }
+    if (standard == STD_AUTO) forced_standard.remove(ch);
+    else forced_standard.insert(ch, standard);
+    show_standard(ch);
+    on_ChannelWheel_valueChanged(ch);
 }

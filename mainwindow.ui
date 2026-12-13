@@ -70,7 +70,7 @@
         <property name="title">
          <string>Configuration</string>
         </property>
-        <layout class="QGridLayout" name="configLayout" columnstretch="0,1,1,0">
+        <layout class="QGridLayout" name="configLayout" columnstretch="0,1,1,0,0">
          <item row="0" column="0">
           <widget class="QLabel" name="label">
            <property name="text">
@@ -92,6 +92,25 @@
           </widget>
          </item>
          <item row="0" column="3">
+          <widget class="QComboBox" name="StandardBox">
+           <item>
+            <property name="text">
+             <string>Auto</string>
+            </property>
+           </item>
+           <item>
+            <property name="text">
+             <string>ATSC 1.0</string>
+            </property>
+           </item>
+           <item>
+            <property name="text">
+             <string>ATSC 3.0</string>
+            </property>
+           </item>
+          </widget>
+         </item>
+         <item row="0" column="4">
           <widget class="QPushButton" name="ViewButton">
            <property name="text">
             <string>View</string>
@@ -119,7 +138,7 @@
            </property>
           </widget>
          </item>
-         <item row="1" column="3">
+         <item row="1" column="4">
           <widget class="QPushButton" name="StopButton">
            <property name="text">
             <string>Stop</string>
@@ -133,7 +152,7 @@
            </property>
           </widget>
          </item>
-         <item row="2" column="1" colspan="3">
+         <item row="2" column="1" colspan="4">
           <widget class="QComboBox" name="ProgramBox">
            <property name="sizeAdjustPolicy">
             <enum>QComboBox::AdjustToMinimumContentsLengthWithIcon</enum>
