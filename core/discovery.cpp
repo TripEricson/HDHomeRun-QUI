@@ -39,12 +39,13 @@ QList<FoundDevice> discover_usb_tuners()
     struct tuner_info list[16];
     int n = tuner_discover_local(list, 16);
     for (int i = 0; i < n; i++) {
-        if (list[i].kind != TUNER_KIND_CXD28XX) continue;
+        if (list[i].kind != TUNER_KIND_CXD28XX && list[i].kind != TUNER_KIND_DVB) continue;
         FoundDevice d;
         d.device_id = QString::fromUtf8(list[i].name);
         d.tuner_count = 1;
         d.discovered = true;
         d.usb_adapter = list[i].tuner_index;
+        d.usb_kind = list[i].kind;
         d.usb_title = QString::fromUtf8(list[i].title);
         found.append(d);
     }

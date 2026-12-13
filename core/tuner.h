@@ -39,6 +39,7 @@
 enum tuner_kind {
     TUNER_KIND_HDHR = 0,
     TUNER_KIND_CXD28XX,                // USB ATSC 3.0 tuner on the cxd28xx driver (GTMedia)
+    TUNER_KIND_DVB,                    // ATSC 1.0 tuner on a standard Linux DVB driver
 };
 
 // One selectable tuner in the list (replaces struct unified_tuner)
@@ -221,5 +222,6 @@ struct tuner_capture {
 
 extern const struct tuner_backend tuner_backend_hdhr;
 extern const struct tuner_backend tuner_backend_cxd28xx;
+extern const struct tuner_backend tuner_backend_dvb;
 
 #endif // TUNER_H

@@ -1,0 +1,2 @@
+// The .exe icon (Explorer, taskbar)
+IDI_ICON1 ICON "qui-collector.ico"

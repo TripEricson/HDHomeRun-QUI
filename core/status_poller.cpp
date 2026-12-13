@@ -61,16 +61,16 @@ bool StatusPoller::usb_status_now(TunerSnapshot *snap) {
     return ok;
 }
 
-void StatusPoller::set_usb_device(int adapter, int generation) {
+void StatusPoller::set_usb_device(int adapter, int kind, int generation) {
     close_all();
     current_generation = generation;
     tuner_index = adapter;
     struct tuner_info info;
     memset(&info, 0, sizeof(info));
-    info.kind = TUNER_KIND_CXD28XX;
+    info.kind = (enum tuner_kind)kind;
     info.tuner_index = adapter;
     snprintf(info.addr, sizeof(info.addr), "/dev/dvb/adapter%d", adapter);
-    snprintf(info.name, sizeof(info.name), "GTMedia-%d", adapter);
+    snprintf(info.name, sizeof(info.name), kind == TUNER_KIND_DVB ? "DVB-%d" : "GTMedia-%d", adapter);
     usb = tuner_open(&info);
     // Opened read-only if another program is already tuning it
     bool read_only = false;

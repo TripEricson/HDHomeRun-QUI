@@ -113,6 +113,7 @@ private:
     // StatusPoller); active_device is null then. As in the TUI, these have
     // no program list, View or channel maps, and capture ALP pcap for 3.0.
     int current_usb_adapter = -1;
+    int current_usb_kind = 0;                  // its tuner_kind (tuner.h)
     bool is_usb() const { return current_usb_adapter >= 0; }
     bool tuner_selected() const { return active_device || is_usb(); }
     void tune_channel(const QString &spec);   // either kind of tuner

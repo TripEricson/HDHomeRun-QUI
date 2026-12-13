@@ -1,8 +1,8 @@
 /*
- * tuner_cxd28xx_none.c
+ * tuner_usb_none.c
  *
- * Stand-in for tuner_cxd28xx.c on systems other than Linux: the cxd28xx
- * driver (and its /dev/dvb and /dev/alpraw devices) exists only there. With
+ * Stand-ins for tuner_cxd28xx.c and tuner_dvb.c on systems other than
+ * Linux: their drivers (and /dev/dvb, /dev/alpraw) exist only there. With
  * no discover function, tuner.c simply finds no USB tuners.
  *
  * HDHomeRun QUI - Copyright (C) 2025 - Mark J. Colombo
@@ -25,4 +25,8 @@
 
 const struct tuner_backend tuner_backend_cxd28xx = {
     .name = "cxd28xx (Linux only)",
+};
+
+const struct tuner_backend tuner_backend_dvb = {
+    .name = "linux-dvb (Linux only)",
 };

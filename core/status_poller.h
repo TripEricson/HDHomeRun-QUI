@@ -72,7 +72,7 @@ public:
 
 public slots:
     void set_device(QString dev_str, int tuner, int generation);   // HDHomeRun (empty: none)
-    void set_usb_device(int adapter, int generation);              // USB tuner /dev/dvb/adapterN
+    void set_usb_device(int adapter, int kind, int generation);    // USB tuner /dev/dvb/adapterN (kind: tuner_kind)
     void poll();
 
 signals:

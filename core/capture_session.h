@@ -60,7 +60,7 @@ public slots:
 
 signals:
     void finished(bool success, QString message);
-    void error_detected(QString filename);   // the owner restarts the capture
+    void error_detected(QString filename, QString reason);   // the owner restarts the capture
     void progress(int seconds_remaining);
 
 private:
@@ -75,12 +75,13 @@ private:
 // --- Worker for USB tuner captures (cxd28xx; the TUI's tuner layer):
 // MPEG-TS (ATSC 1.0) or ALP pcap (ATSC 3.0). Opens its own handle on the
 // tuner (read-only, since the status poller holds it), as the TUI's
-// capture code reads it: TS errors from the stream, and for ATSC 3.0 a
-// symbol quality below 100 counts as an error after the first 2 s. ---
+// capture code reads it: TS errors from the stream, and on both standards
+// a lost lock or symbol quality below 100 counts as an error after the
+// first 2 s (checked every 250 ms for ATSC 3.0, every second for 1.0). ---
 class UsbCaptureWorker : public QObject {
     Q_OBJECT
 public:
-    explicit UsbCaptureWorker(int adapter, bool atsc3, QString filename, int duration, bool restart_on_err, QObject *parent = nullptr);
+    explicit UsbCaptureWorker(int adapter, int kind, bool atsc3, QString filename, int duration, bool restart_on_err, QObject *parent = nullptr);
     void request_stop();
 
 public slots:
@@ -88,11 +89,12 @@ public slots:
 
 signals:
     void finished(bool success, QString message);
-    void error_detected(QString filename);
+    void error_detected(QString filename, QString reason);
     void progress(int seconds_remaining);
 
 private:
     int adapter;
+    int kind;                     // tuner_kind (tuner.h)
     bool atsc3;
     QString file_name;
     int duration_sec;
@@ -108,6 +110,7 @@ struct CaptureRequest {
     QString save_directory;
     int duration_sec = 30;
     bool restart_on_error = true;
+    int max_attempts = 0;         // restarts give up after this many tries (0 = never, as in the TUI)
 
     // The tuner's channel string when the capture starts ("auto:33",
     // "atsc3:593000000:0+1", ...). Restarts and the end of the capture tune
@@ -118,13 +121,16 @@ struct CaptureRequest {
     // ATSC 3.0 only
     QString atsc3_format = "dbg"; // "dbg", "alp-pcap" or "ipv4-pcap" (models that report dBm)
     QList<int> plps;              // PLPs to capture; empty = the ones locked when it starts
+    bool wait_for_plps = true;    // wait (up to 3 s) for all of them to lock before starting;
+                                  // off when the caller has already checked the lock itself
 
     ChannelMap channel_map;       // turns the frequency into "rfNN" for the file name
 
-    // USB tuner (cxd28xx): its /dev/dvb adapter number, and the status
+    // USB tuner: its /dev/dvb adapter number and kind, and the status
     // poller whose thread has it open (for PLP info, the .txt and retuning).
     // ATSC 3.0 captures from it are always ALP pcap.
     int usb_adapter = -1;
+    int usb_kind = 0;             // its tuner_kind (tuner.h): cxd28xx or standard DVB driver
     StatusPoller *usb_host = nullptr;
     bool is_usb() const { return usb_adapter >= 0; }
 
@@ -143,7 +149,8 @@ public:
     void stop();         // e.g. the Stop button: ends the capture, keeps what's saved
 
     // Feed it the status poller's readings while it runs: an ATSC 3.0
-    // capture uses them to spot signal drops (Restart on Error).
+    // capture judges each one for signal drops (Restart on Error), so read
+    // the tuner often during one -- every 250 ms in the QUI and QUI Collector.
     void status_update(const TunerSnapshot &snap);
 
     bool is_active() const { return active; }
@@ -166,12 +173,13 @@ private slots:
     void check_atsc3_status();
     void update_atsc3_countdown();
     void handle_atsc1_worker_finished(bool success, QString msg);
-    void handle_atsc1_worker_error(QString filename);
+    void handle_atsc1_worker_error(QString filename, QString reason);
 
 private:
     void start_atsc3_save();
     void start_atsc1_save();
     void perform_auto_restart();
+    bool out_of_attempts();       // max_attempts reached: ends the capture
     void teardown_atsc3_transfer();
     void cleanup_atsc1_worker();
     // Ends the capture: stops everything, frees and retunes the tuner, then

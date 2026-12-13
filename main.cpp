@@ -26,6 +26,7 @@
 #endif
 
 #include <QApplication>
+#include <QIcon>
 #include <QLocale>
 #include <QTranslator>
 
@@ -57,6 +58,13 @@ int main(int argc, char *argv[])
 #endif
     QApplication::setApplicationName("HDHomeRun Config QUI");
     QApplication::setApplicationVersion(QUI_VERSION);
+    // The icon: built in for the window, and the installed .desktop file's
+    // name, which is how Wayland desktops find it for the taskbar
+    QIcon icon;
+    for (int size : { 16, 24, 32, 48, 64, 128, 256 })
+        icon.addFile(QString(":/icons/hdhomerun-qui-%1.png").arg(size), QSize(size, size));
+    QApplication::setWindowIcon(icon);
+    QGuiApplication::setDesktopFileName("hdhomerun-qui");
 
     QTranslator translator;
     const QStringList uiLanguages = QLocale::system().uiLanguages();

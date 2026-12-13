@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=HDHomeRun Config QUI
+GenericName=TV Tuner Monitor
+Comment=Tune, meter and capture from HDHomeRun and USB TV tuners
+Exec=HDHomeRun-QUI
+Icon=hdhomerun-qui
+Terminal=false
+Categories=AudioVideo;TV;Utility;

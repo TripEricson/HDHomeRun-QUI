@@ -79,7 +79,7 @@ MainWindow::MainWindow(QWidget *parent)
 
     // Version comes from CMakeLists.txt (project VERSION), via main.cpp
     this->setWindowTitle(QString("HDHomeRun Config QUI v%1").arg(QApplication::applicationVersion()));
-    this->setWindowIcon(QApplication::style()->standardIcon(QStyle::SP_ComputerIcon));
+    // (the window icon is the application's, set in main.cpp)
 
     active_device = nullptr;
     last_plp_freq = "";
@@ -134,6 +134,10 @@ MainWindow::MainWindow(QWidget *parent)
     // 0 shows as blank ("nothing selected"); the maximum comes from the channel map
     ui->ChannelWheel->setMinimum(0);
     ui->ChannelWheel->setSpecialValueText(" ");
+    // Typing a channel tunes when it's finished (Enter, or leaving the field),
+    // not at each digit: otherwise the "1" of "12" tunes, and since 1 isn't a
+    // channel it jumps to 2. The arrows and the mouse wheel still tune at once.
+    ui->ChannelWheel->setKeyboardTracking(false);
 
     ui->BroadcastMapBox->addItems({"us-bcast", "us-cable", "us-hrc", "us-irc"});
     rebuild_channel_list(ui->BroadcastMapBox->currentText());
@@ -351,6 +355,7 @@ void MainWindow::on_SaveButton_clicked()
     if (is_usb()) {
         req.device_ip.clear();
         req.usb_adapter = current_usb_adapter;
+        req.usb_kind = current_usb_kind;
         req.usb_host = poller;
     }
 
@@ -378,6 +383,9 @@ void MainWindow::start_capture(const CaptureRequest &request)
     set_ui_enabled(false);
     is_saving = true;
     ui->SaveButton->setText("Stop");
+
+    // An ATSC 3.0 capture judges every status reading for drops: read more often
+    if (request.atsc3 && !request.is_usb()) status_timer->setInterval(250);
 
     capture = new CaptureSession(request, this);
     connect(capture, &CaptureSession::status_message, this, [this](const QString &msg) {
@@ -407,6 +415,7 @@ void MainWindow::handle_capture_finished(CaptureSession::Outcome outcome, const 
     if (capture) capture->deleteLater();
     capture = nullptr;
     is_saving = false;
+    if (status_timer->isActive()) status_timer->setInterval(500);
     set_ui_enabled(true);
     ui->SaveButton->setText("Save");
     ui->statusbar->showMessage(message);
@@ -546,6 +555,7 @@ void MainWindow::add_usb_tuner(const FoundDevice &d)
     QListWidgetItem *item = new QListWidgetItem(d.device_id);
     item->setData(Qt::UserRole, QString());
     item->setData(Qt::UserRole + 1, d.usb_adapter);
+    item->setData(Qt::UserRole + 6, d.usb_kind);
     item->setData(Qt::UserRole + 2, d.device_id);
     item->setData(Qt::UserRole + 3, false);
     item->setData(Qt::UserRole + 4, true);
@@ -766,6 +776,7 @@ void MainWindow::on_DeviceList_itemClicked(QListWidgetItem *item)
     current_tuner_index = item->data(Qt::UserRole + 1).toInt();
     current_device_id = item->data(Qt::UserRole + 2).toString();
     current_usb_adapter = item->data(Qt::UserRole + 5).toBool() ? current_tuner_index : -1;
+    current_usb_kind = item->data(Qt::UserRole + 6).toInt();
 
     if (is_usb()) {
         // Opened by the status poller's thread (point_poller_at_current_device)
@@ -1327,9 +1338,10 @@ void MainWindow::point_poller_at_current_device()
     if (is_usb()) {
         device_generation++;
         int adapter = current_usb_adapter;
+        int kind = current_usb_kind;
         int gen = device_generation;
         StatusPoller *p = poller;
-        QMetaObject::invokeMethod(poller, [p, adapter, gen]() { p->set_usb_device(adapter, gen); },
+        QMetaObject::invokeMethod(poller, [p, adapter, kind, gen]() { p->set_usb_device(adapter, kind, gen); },
                                   Qt::QueuedConnection);
         return;
     }

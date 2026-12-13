@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=QUI Collector
+GenericName=TV Capture Scanner
+Comment=Capture a list of TV channels in turn, restarting on errors
+Exec=QUICollector
+Icon=qui-collector
+Terminal=false
+Categories=AudioVideo;TV;Utility;

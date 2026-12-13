@@ -20,6 +20,7 @@
 // In list order: local tuners first, above the network ones
 static const struct tuner_backend *const backends[] = {
     &tuner_backend_cxd28xx,
+    &tuner_backend_dvb,
     &tuner_backend_hdhr,
 };
 #define NUM_BACKENDS (int)(sizeof(backends) / sizeof(backends[0]))
@@ -29,6 +30,7 @@ static const struct tuner_backend *backend_for(enum tuner_kind kind)
     switch (kind) {
     case TUNER_KIND_HDHR: return &tuner_backend_hdhr;
     case TUNER_KIND_CXD28XX: return &tuner_backend_cxd28xx;
+    case TUNER_KIND_DVB: return &tuner_backend_dvb;
     }
     return NULL;
 }

@@ -50,6 +50,22 @@ extern "C" {
 // =========================================================
 // SAVE WORKER (ATSC 1.0)
 // =========================================================
+// What a restart is for, for the status line and the log
+static QString counts_reason(long te, long ne, long se)
+{
+    QStringList parts;
+    if (te > 0) parts << QString("%1 transport").arg(te);
+    if (ne > 0) parts << QString("%1 network").arg(ne);
+    if (se > 0) parts << QString("%1 sequence").arg(se);
+    return parts.join(", ") + (parts.size() == 1 && (te + ne + se) == 1 ? " error" : " errors");
+}
+
+static QString signal_reason(const char *lock_str, int seq)
+{
+    if (strcmp(lock_str, "none") == 0) return "lost the lock";
+    return QString("symbol quality %1%").arg(seq);
+}
+
 SaveWorker::SaveWorker(QString dev_str, QString filename, int duration, bool restart_on_err, int tuner_idx, QObject *parent)
     : QObject(parent), device_str(dev_str), file_name(filename), duration_sec(duration), restart_enabled(restart_on_err), tuner_index(tuner_idx), stop_requested(false) {}
 
@@ -125,6 +141,7 @@ void SaveWorker::process() {
     qint64 last_progress = -1000;
     qint64 last_check = 0;
     bool found_error = false;
+    QString reason;   // why, if found_error
     bool write_failed = false;
     int write_errno = 0;
     unsigned long long total_bytes = 0;
@@ -154,7 +171,9 @@ void SaveWorker::process() {
             QThread::msleep(64);
         }
 
-        // Check the error counters once per second
+        // Once per second: the error counters, and -- as for ATSC 3.0 --
+        // the signal itself: after the first 2 s, losing the lock or symbol
+        // quality below 100 is an error too, even before a counter moves.
         if (restart_enabled && (elapsed - last_check >= 1000)) {
             last_check = elapsed;
             if (hdhomerun_device_get_var(device, debug_path, &debug_str, NULL) > 0) {
@@ -165,7 +184,16 @@ void SaveWorker::process() {
                 if (cur_te > start_te || cur_ne > start_ne || cur_se > start_se) {
                     found_error = true;
                     stop_requested = true;
+                    reason = counts_reason(cur_te - start_te, cur_ne - start_ne, cur_se - start_se);
                 }
+            }
+            struct hdhomerun_tuner_status_t st;
+            char *raw = NULL;
+            if (!found_error && elapsed >= 2000 && hdhomerun_device_get_tuner_status(device, &raw, &st) > 0 &&
+                (strcmp(st.lock_str, "none") == 0 || st.symbol_error_quality < 100)) {
+                found_error = true;
+                stop_requested = true;
+                reason = signal_reason(st.lock_str, st.symbol_error_quality);
             }
         }
     }
@@ -189,14 +217,14 @@ void SaveWorker::process() {
         emit finished(false, QString("Save stopped: couldn't write to %1 (%2).")
                              .arg(file_name, QString::fromLocal8Bit(strerror(write_errno))));
     } else if (found_error) {
-        emit error_detected(file_name);
+        emit error_detected(file_name, reason);
     } else if (total_bytes == 0) {
         // Nothing arrived: don't leave an empty file behind
         QFile::remove(file_name);
         if (stop_requested) {
             emit finished(false, "Stopped; no data was saved.");
         } else if (restart_enabled) {
-            emit error_detected(file_name);   // treat like any other error: retry
+            emit error_detected(file_name, "no data from the tuner");   // treat like any other error: retry
         } else {
             emit finished(false, "Save failed: no data received from the tuner.");
         }
@@ -211,8 +239,8 @@ void SaveWorker::process() {
 // =========================================================
 // USB CAPTURE WORKER (cxd28xx, through the TUI's tuner layer)
 // =========================================================
-UsbCaptureWorker::UsbCaptureWorker(int adapter_no, bool is_atsc3, QString filename, int duration, bool restart_on_err, QObject *parent)
-    : QObject(parent), adapter(adapter_no), atsc3(is_atsc3), file_name(filename), duration_sec(duration), restart_enabled(restart_on_err), stop_requested(false) {}
+UsbCaptureWorker::UsbCaptureWorker(int adapter_no, int tuner_kind, bool is_atsc3, QString filename, int duration, bool restart_on_err, QObject *parent)
+    : QObject(parent), adapter(adapter_no), kind(tuner_kind), atsc3(is_atsc3), file_name(filename), duration_sec(duration), restart_enabled(restart_on_err), stop_requested(false) {}
 
 void UsbCaptureWorker::request_stop() {
     stop_requested = true;
@@ -221,7 +249,7 @@ void UsbCaptureWorker::request_stop() {
 void UsbCaptureWorker::process() {
     struct tuner_info info;
     memset(&info, 0, sizeof(info));
-    info.kind = TUNER_KIND_CXD28XX;
+    info.kind = (enum tuner_kind)kind;
     info.tuner_index = adapter;
     snprintf(info.addr, sizeof(info.addr), "/dev/dvb/adapter%d", adapter);
     struct tuner *t = tuner_open(&info);
@@ -273,6 +301,7 @@ void UsbCaptureWorker::process() {
     qint64 last_progress = -1000;
     qint64 last_check = 0;
     bool found_error = false, write_failed = false, read_failed = false, ended = false;
+    QString reason;   // why, if found_error
     int write_errno = 0;
     unsigned long long total_bytes = 0;
     static uint8_t buf[65536];   // one worker at a time per process is all we run
@@ -306,20 +335,32 @@ void UsbCaptureWorker::process() {
         if (write_failed || read_failed) break;
         if (!got) QThread::msleep(20);
 
-        // Errors once a second, as the TUI checks them
-        if (restart_enabled && elapsed - last_check >= 1000) {
+        // Errors: ATSC 1.0 once a second, as the TUI checks it (its error
+        // counters catch anything in between); ATSC 3.0, with no counters,
+        // every 250 ms, as often as the tuner layer refreshes its status
+        if (restart_enabled && elapsed - last_check >= (atsc3 ? 250 : 1000)) {
             last_check = elapsed;
             if (atsc3) {
                 if (elapsed >= 2000 && tuner_get_status(t, &st) > 0 && st.symbol_error_quality < 100) {
                     found_error = true;
+                    reason = signal_reason(st.lock_str, st.symbol_error_quality);
                     break;
                 }
             } else {
+                // The stream's error counts, and (as for 3.0) the signal itself
                 struct tuner_errors e;
                 tuner_get_errors(t, &e);
                 if (e.transport > start_err.transport || e.network > start_err.network ||
                     e.sequence > start_err.sequence) {
                     found_error = true;
+                    reason = counts_reason((long)(e.transport - start_err.transport), (long)(e.network - start_err.network),
+                                           (long)(e.sequence - start_err.sequence));
+                    break;
+                }
+                if (elapsed >= 2000 && tuner_get_status(t, &st) > 0 &&
+                    (strcmp(st.lock_str, "none") == 0 || st.symbol_error_quality < 100)) {
+                    found_error = true;
+                    reason = signal_reason(st.lock_str, st.symbol_error_quality);
                     break;
                 }
             }
@@ -345,13 +386,13 @@ void UsbCaptureWorker::process() {
         // Unplugged, or another program is reading the tuner's ALP stream
         emit finished(false, QString("Save stopped: the USB tuner stopped sending data. Partial file: %1").arg(file_name));
     } else if (found_error) {
-        emit error_detected(file_name);
+        emit error_detected(file_name, reason);
     } else if (payload == 0) {
         QFile::remove(file_name);
         if (stop_requested) {
             emit finished(false, "Stopped; no data was saved.");
         } else if (restart_enabled) {
-            emit error_detected(file_name);
+            emit error_detected(file_name, "no data from the tuner");
         } else {
             emit finished(false, "Save failed: no data received from the tuner.");
         }
@@ -432,6 +473,10 @@ void CaptureSession::stop()
 void CaptureSession::status_update(const TunerSnapshot &snap)
 {
     last_snapshot = snap;
+    // ATSC 3.0 has no error counters to fall back on, so every reading is
+    // judged as it arrives (the owner reads every 250 ms during a 3.0
+    // capture); the 1 s timer is left for the no-clean-lock timeout.
+    if (active && req.atsc3 && atsc3_monitor_timer->isActive()) check_atsc3_status();
 }
 
 void CaptureSession::finish(Outcome outcome, const QString &message,
@@ -586,6 +631,8 @@ void CaptureSession::perform_auto_restart() {
     // Free the tuner from the aborted HTTP stream (avoids 503 on retry),
     // then restore state to clear hardware buffers (TUI logic). If another
     // client has taken the tuner, a retry can't succeed: give up instead.
+    if (out_of_attempts()) return;
+
     QString taken_by = release_tuner_from_http();
     if (!taken_by.isEmpty()) {
         QString msg = QString("Capture stopped: tuner %1 is now in use by %2.")
@@ -603,6 +650,12 @@ void CaptureSession::perform_auto_restart() {
     emit countdown(-1);
 
     restart_timer->start(delay_ms);
+}
+
+bool CaptureSession::out_of_attempts() {
+    if (req.max_attempts <= 0 || save_attempts < req.max_attempts) return false;
+    finish(Failed, QString("Gave up after %1 tries: every capture had errors.").arg(save_attempts));
+    return true;
 }
 
 void CaptureSession::start_atsc3_save() {
@@ -636,7 +689,7 @@ void CaptureSession::start_atsc3_save() {
 
     // Wait for every requested PLP to lock before starting, as the TUI does:
     // up to 3 more checks, 1 s apart (on a timer, so the window stays usable).
-    {
+    if (req.wait_for_plps) {
         QSet<int> wanted;
         for (const QString &id : cached_plp_str.split('p', Qt::SkipEmptyParts)) wanted.insert(id.toInt());
 
@@ -700,7 +753,7 @@ void CaptureSession::start_atsc3_save() {
         // ALP pcap of the PLPs the demod is decoding, on a worker thread,
         // which also watches for errors. Details .txt first, as below.
         write_l1_sidecar();
-        usb_worker = new UsbCaptureWorker(req.usb_adapter, true, current_save_filename, cached_duration, req.restart_on_error);
+        usb_worker = new UsbCaptureWorker(req.usb_adapter, req.usb_kind, true, current_save_filename, cached_duration, req.restart_on_error);
         start_worker(usb_worker, true);
         emit status_message(QString("Saving ATSC 3.0 to %1...").arg(current_save_filename));
         return;
@@ -817,8 +870,8 @@ void CaptureSession::handle_atsc3_save_finished() {
     finish(Failed, msg);
 }
 
-// Runs once a second during an ATSC 3.0 capture when Restart on Error is on.
-// Uses the latest status reading, so it never blocks.
+// Runs for every status reading during an ATSC 3.0 capture when Restart on
+// Error is on (and once a second besides). Never blocks.
 void CaptureSession::check_atsc3_status() {
     if (!active || !req.atsc3) return;
 
@@ -945,7 +998,7 @@ void CaptureSession::start_atsc1_save() {
     cleanup_atsc1_worker();   // never leave a previous worker behind
 
     if (req.is_usb()) {
-        usb_worker = new UsbCaptureWorker(req.usb_adapter, false, current_save_filename, duration, req.restart_on_error);
+        usb_worker = new UsbCaptureWorker(req.usb_adapter, req.usb_kind, false, current_save_filename, duration, req.restart_on_error);
         start_worker(usb_worker, false);
     } else {
         save_worker = new SaveWorker(req.connect_string(), current_save_filename, duration, req.restart_on_error, req.tuner);
@@ -971,9 +1024,9 @@ void CaptureSession::start_worker(QObject *worker, bool atsc3_errors_restart)
         connect(worker_thread, &QThread::started, u, &UsbCaptureWorker::process);
         connect(u, &UsbCaptureWorker::finished, this, &CaptureSession::handle_atsc1_worker_finished);
         if (atsc3_errors_restart) {
-            connect(u, &UsbCaptureWorker::error_detected, this, [this](QString) {
+            connect(u, &UsbCaptureWorker::error_detected, this, [this](QString, QString reason) {
                 if (!active) return;
-                qDebug() << "USB tuner: symbol quality error during the ATSC 3.0 capture.";
+                qDebug().noquote() << "USB tuner: error during the ATSC 3.0 capture:" << reason;
                 perform_auto_restart();
             });
         } else {
@@ -991,17 +1044,20 @@ void CaptureSession::handle_atsc1_worker_finished(bool success, QString msg) {
     finish(success ? Completed : Failed, msg);
 }
 
-void CaptureSession::handle_atsc1_worker_error(QString filename) {
+void CaptureSession::handle_atsc1_worker_error(QString filename, QString reason) {
     if (!active) return;
+    qDebug().noquote() << "Capture error:" << reason;
     QFile::remove(filename);
 
-    // Retries until it succeeds or Stop (no attempt limit, as in the TUI)
+    // Retries until it succeeds or Stop (no attempt limit, as in the TUI),
+    // unless the request sets one
     cleanup_atsc1_worker();
+    if (out_of_attempts()) return;
 
     // TUI logic: restore state to clear hardware buffers
     restore_tuner_state();
 
-    emit status_message(QString("Error detected. Restarting capture (attempt %1)...").arg(save_attempts + 1));
+    emit status_message(QString("Error detected (%1). Restarting capture (attempt %2)...").arg(reason).arg(save_attempts + 1));
     emit countdown(-1);
 
     restart_timer->start(2000);

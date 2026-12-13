@@ -1,0 +1,19 @@
+<RCC>
+    <!-- Window icons for both programs, built in -->
+    <qresource prefix="/icons">
+        <file>hdhomerun-qui-16.png</file>
+        <file>hdhomerun-qui-24.png</file>
+        <file>hdhomerun-qui-32.png</file>
+        <file>hdhomerun-qui-48.png</file>
+        <file>hdhomerun-qui-64.png</file>
+        <file>hdhomerun-qui-128.png</file>
+        <file>hdhomerun-qui-256.png</file>
+        <file>qui-collector-16.png</file>
+        <file>qui-collector-24.png</file>
+        <file>qui-collector-32.png</file>
+        <file>qui-collector-48.png</file>
+        <file>qui-collector-64.png</file>
+        <file>qui-collector-128.png</file>
+        <file>qui-collector-256.png</file>
+    </qresource>
+</RCC>

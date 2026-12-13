@@ -32,6 +32,8 @@ CMakeLists.txt.user.*
 
 # --- The compiled program ---
 /HDHomeRun-QUI
+/QUICollector
+/BulkCollector
 *.o
 *.obj
 *.a

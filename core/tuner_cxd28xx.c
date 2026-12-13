@@ -20,9 +20,11 @@
  *   captures         ALP pcap (ATSC 3.0) and MPEG-TS (ATSC 1.0); the TS
  *                    error counters are counted from the stream
  *
- * Not available from this tuner yet: program list and TSID (from the
- * broadcast's tables, not the demod), live viewing, .dbg captures and
- * channel maps.
+ *   programs, TSID   ATSC 1.0: from the PAT and PSIP (ts_psi.c), in the
+ *                    HDHomeRun's streaminfo format
+ *
+ * Not available from this tuner yet: ATSC 3.0 programs (from the SLT), live
+ * viewing, .dbg captures and channel maps.
  *
  * HDHomeRun TUI - Copyright (C) 2025 - Mark J. Colombo
  *
@@ -47,6 +49,7 @@
 #include "alp_raw.h"
 #include "tuner.h"
 #include "l1_detail_parser.h"
+#include "ts_psi.h"
 
 #ifndef SYS_ATSC3
 #define SYS_ATSC3 35                   // not in older kernel headers
@@ -87,6 +90,8 @@ struct cx_tuner {
     // TS error counters (HDHomeRun te/ne/se), counted during TS captures
     long ts_te, ts_ne, ts_se;
     uint8_t cc[8192];                  // last continuity counter per PID, 0xFF = none
+
+    struct ts_psi *psi;                // ATSC 1.0: PAT and VCT, for streaminfo
 
     // caches
     struct timespec status_at, l1_at;
@@ -432,6 +437,7 @@ static struct tuner *cx_open(const struct tuner_info *info)
 static void cx_close(struct tuner *t)
 {
     struct cx_tuner *ct = C(t);
+    ts_psi_close(ct->psi);
     close(ct->fe);
     close(ct->raw);
     free(ct->l1_b64);
@@ -441,7 +447,7 @@ static void cx_close(struct tuner *t)
 static unsigned cx_caps(struct tuner *t)
 {
     (void)t;
-    return TUNER_CAP_ALP_PCAP | TUNER_CAP_TS;
+    return TUNER_CAP_ALP_PCAP | TUNER_CAP_TS | TUNER_CAP_PROGRAMS;   // programs: ATSC 1.0 only
 }
 
 static void drop_caches(struct cx_tuner *ct)
@@ -518,6 +524,17 @@ static void auto_step(struct cx_tuner *ct)
 // Pre-BCH BER below this is corrected by BCH (it corrects ~2e-4 of a frame)
 #define BER_CLEAN 1e-4
 
+// ATSC 1.0 signal quality on the HDHomeRun's scale: linear in the SNR, 50%
+// at 16 dB and 100% at 32 dB. (The driver's own percentage, 2.4 per whole
+// dB, reads low on 1.0; on 3.0 it matches the HDHomeRun, so 3.0 keeps it.)
+// Above 32 dB the bar stays full and the dB figure keeps going.
+static int atsc1_snq_percent(double snr_db)
+{
+    if (isnan(snr_db) || snr_db <= 0) return 0;
+    long pct = lround(snr_db * 100.0 / 32.0);
+    return pct > 100 ? 100 : (int)pct;
+}
+
 static int cx_get_status(struct tuner *t, struct tuner_status *st)
 {
     struct cx_tuner *ct = C(t);
@@ -572,6 +589,7 @@ static int cx_get_status(struct tuner *t, struct tuner_status *st)
         bool atsc1 = (ct->delsys == SYS_ATSC);
         if (s->signal_strength > 100) s->signal_strength = 100;
         if (s->signal_to_noise_quality > 100) s->signal_to_noise_quality = 100;
+        if (locked && atsc1 && !isnan(snr)) s->signal_to_noise_quality = atsc1_snq_percent(snr);
 
         // Symbol quality. ATSC 3.0: 100 while BCH can correct what LDPC
         // leaves, then falling with the BER (25 points per decade).
@@ -621,6 +639,29 @@ static int cx_get_plpinfo(struct tuner *t, const char **text)
     refresh_l1(ct);
     if (!ct->plpinfo_ok) return 0;
     *text = ct->plpinfo;
+    return 1;
+}
+
+/* ATSC 1.0 programs: the PAT and VCT, collected by section filters on the
+ * demux while locked (ts_psi.c), in the HDHomeRun's streaminfo format.
+ * Retuning, or losing the lock, starts over. */
+static int cx_get_streaminfo(struct tuner *t, const char **text)
+{
+    struct cx_tuner *ct = C(t);
+    struct tuner_status st;
+    if (cx_get_status(t, &st) <= 0 || strcmp(st.lock_str, "8vsb") != 0) {
+        ts_psi_close(ct->psi);
+        ct->psi = NULL;
+        return 0;
+    }
+    if (ct->psi && strcmp(ts_psi_key(ct->psi), st.channel) != 0) {
+        ts_psi_close(ct->psi);
+        ct->psi = NULL;
+    }
+    if (!ct->psi) ct->psi = ts_psi_open(ct->adapter, st.channel);
+    const char *s = ts_psi_streaminfo(ct->psi);
+    if (!s) return 0;
+    *text = s;
     return 1;
 }
 
@@ -969,6 +1010,7 @@ const struct tuner_backend tuner_backend_cxd28xx = {
     .caps = cx_caps,
     .get_status = cx_get_status,
     .get_plpinfo = cx_get_plpinfo,
+    .get_streaminfo = cx_get_streaminfo,
     .get_errors = cx_get_errors,
     .get_version = cx_get_version,
     .get_l1_string = cx_get_l1_string,

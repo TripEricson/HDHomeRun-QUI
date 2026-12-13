@@ -39,14 +39,17 @@ struct FoundDevice {
     int tuner_count = 0;          // 0 = a remembered address that didn't answer
     bool remembered = false;
     bool discovered = false;      // found by broadcast discovery
-    // USB tuner (cxd28xx driver, e.g. the HDTV Mate) when >= 0: its
-    // /dev/dvb adapter number. device_id is then its name ("GTMedia-0").
+    // USB tuner when >= 0: its /dev/dvb adapter number. device_id is then
+    // its name ("GTMedia-0" on the cxd28xx driver, e.g. the HDTV Mate;
+    // "DVB-1" on a standard DVB driver), usb_kind its tuner_kind (tuner.h).
     int usb_adapter = -1;
+    int usb_kind = 0;
     QString usb_title;            // e.g. "Tuner GTMedia-0 (/dev/dvb/adapter0, Sony CXD2878...)"
 };
 
-// USB tuners on the cxd28xx driver (/dev/dvb + /dev/alpraw), via the TUI's
-// tuner layer. Always empty on systems other than Linux.
+// USB tuners -- on the cxd28xx driver (/dev/dvb + /dev/alpraw), or ATSC 1.0
+// tuners on standard DVB drivers -- via the TUI's tuner layer. Always empty
+// on systems other than Linux.
 QList<FoundDevice> discover_usb_tuners();
 
 // Asks the device at ip for its ID and real tuner count. false if unreachable.

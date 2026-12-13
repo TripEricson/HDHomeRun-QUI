@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.16)   # Qt 6 needs 3.16+
 
 # The version shown in the window title -- change it here only
-project(HDHomeRun-QUI VERSION 0.2.0 LANGUAGES C CXX)
+project(HDHomeRun-QUI VERSION 0.3.0 LANGUAGES C CXX)
 
 set(CMAKE_AUTOUIC ON)
 set(CMAKE_AUTOMOC ON)
@@ -103,6 +103,8 @@ add_library(hdhr_core STATIC
         core/discovery.h
         core/capture_session.cpp
         core/capture_session.h
+        core/tsid_calls.cpp
+        core/tsid_calls.h
         # Shared L1 parser files from the TUI / RENDER (use unchanged)
         core/l1_detail_parser.c
         core/l1_detail_parser.h
@@ -117,13 +119,20 @@ add_library(hdhr_core STATIC
         ${HDHOMERUN_SRCS}
 )
 
-# USB tuners on the cxd28xx driver (e.g. the HDTV Mate) are Linux only:
-# tuner_cxd28xx.c is the TUI's backend for them (use unchanged); elsewhere a
-# stand-in that finds none.
+# USB tuners are Linux only: tuner_cxd28xx.c (the HDTV Mate and other
+# cxd28xx tuners) and tuner_dvb.c (ATSC 1.0 tuners on standard DVB drivers)
+# are the TUI's backends for them (use unchanged); elsewhere stand-ins that
+# find none.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    target_sources(hdhr_core PRIVATE core/tuner_cxd28xx.c core/alp_raw.h)
+    target_sources(hdhr_core PRIVATE
+        core/tuner_cxd28xx.c core/alp_raw.h
+        # Other USB ATSC 1.0 tuners (standard DVB drivers), with signal
+        # scaling from usb_tuners.conf (built in as tuner_dvb_builtin.h)
+        core/tuner_dvb.c core/tuner_dvb_conf.c core/tuner_dvb_conf.h core/tuner_dvb_builtin.h
+        # ATSC 1.0 TSID and programs for both USB backends, from the PAT and VCT
+        core/ts_psi.c core/ts_psi.h)
 else()
-    target_sources(hdhr_core PRIVATE core/tuner_cxd28xx_none.c)
+    target_sources(hdhr_core PRIVATE core/tuner_usb_none.c)
 endif()
 
 target_include_directories(hdhr_core PUBLIC
@@ -167,66 +176,86 @@ if(WIN32)
         $<$<COMPILE_LANGUAGE:CXX>:NOMINMAX>)
 endif()
 
-# --- HDHomeRun-QUI ---
-set(PROJECT_SOURCES
+# --- The programs ---
+# Settings every program here shares: the version, hdhr_core and Qt Widgets,
+# the plugins a static Qt 5 (as MXE builds for Windows) has to link in by
+# hand (main.cpp imports them when QUI_STATIC_QT5 is defined), and a GUI
+# program on Windows and macOS.
+function(qui_program target)
+    if(QT_VERSION_MAJOR EQUAL 6)
+        qt_add_executable(${target} MANUAL_FINALIZATION ${ARGN})
+    else()
+        add_executable(${target} ${ARGN})
+    endif()
+    target_compile_definitions(${target} PRIVATE QUI_VERSION="${PROJECT_VERSION}")
+    target_link_libraries(${target} PRIVATE hdhr_core Qt${QT_VERSION_MAJOR}::Widgets)
+    if(WIN32 AND QT_VERSION_MAJOR EQUAL 5)
+        get_target_property(_qt_core_type Qt5::Core TYPE)
+        if(_qt_core_type STREQUAL "STATIC_LIBRARY")
+            message(STATUS "Static Qt 5: linking the Windows platform plugin into ${target}")
+            target_link_libraries(${target} PRIVATE Qt5::QWindowsIntegrationPlugin)
+            target_compile_definitions(${target} PRIVATE QUI_STATIC_QT5)
+            if(TARGET Qt5::QWindowsVistaStylePlugin)
+                target_link_libraries(${target} PRIVATE Qt5::QWindowsVistaStylePlugin)
+                target_compile_definitions(${target} PRIVATE QUI_IMPORT_VISTA_STYLE)
+            endif()
+        endif()
+    endif()
+    set_target_properties(${target} PROPERTIES
+        MACOSX_BUNDLE_BUNDLE_VERSION ${PROJECT_VERSION}
+        MACOSX_BUNDLE_SHORT_VERSION_STRING ${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR}
+        MACOSX_BUNDLE TRUE
+        WIN32_EXECUTABLE TRUE
+    )
+    if(QT_VERSION_MAJOR EQUAL 6)
+        qt_finalize_executable(${target})
+    endif()
+endfunction()
+
+# HDHomeRun-QUI: one tuner, looked at and captured by hand
+# Window icons (both programs), and on Windows the .exe icon
+set(QUI_ICONS icons/icons.qrc)
+if(WIN32)
+    set(QUI_EXE_ICON icons/hdhomerun-qui.rc)
+    set(COLLECTOR_EXE_ICON icons/qui-collector.rc)
+endif()
+
+qui_program(HDHomeRun-QUI
         main.cpp
         mainwindow.cpp
         mainwindow.h
         mainwindow.ui
+        ${QUI_ICONS}
+        ${QUI_EXE_ICON}
 )
+target_include_directories(HDHomeRun-QUI PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
-if(QT_VERSION_MAJOR EQUAL 6)
-    qt_add_executable(HDHomeRun-QUI
-        MANUAL_FINALIZATION
-        ${PROJECT_SOURCES}
-    )
-else()
-    add_executable(HDHomeRun-QUI
-        ${PROJECT_SOURCES}
-    )
-endif()
-
-target_compile_definitions(HDHomeRun-QUI PRIVATE QUI_VERSION="${PROJECT_VERSION}")
-
-target_link_libraries(HDHomeRun-QUI PRIVATE
-    hdhr_core
-    Qt${QT_VERSION_MAJOR}::Widgets
+# QUI Collector: captures a list of channels in turn
+qui_program(QUICollector
+        collector/main.cpp
+        collector/collector_window.cpp
+        collector/collector_window.h
+        collector/collector_settings.cpp
+        collector/collector_settings.h
+        ${QUI_ICONS}
+        ${COLLECTOR_EXE_ICON}
 )
-
-target_include_directories(HDHomeRun-QUI PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}
-)
-
-# A static Qt 5 (as MXE builds for Windows) needs its plugins linked in by
-# hand: the Windows platform plugin, and the native Windows style if present.
-# main.cpp imports them when QUI_STATIC_QT5 is defined.
-if(WIN32 AND QT_VERSION_MAJOR EQUAL 5)
-    get_target_property(_qt_core_type Qt5::Core TYPE)
-    if(_qt_core_type STREQUAL "STATIC_LIBRARY")
-        message(STATUS "Static Qt 5: linking the Windows platform plugin")
-        target_link_libraries(HDHomeRun-QUI PRIVATE Qt5::QWindowsIntegrationPlugin)
-        target_compile_definitions(HDHomeRun-QUI PRIVATE QUI_STATIC_QT5)
-        if(TARGET Qt5::QWindowsVistaStylePlugin)
-            target_link_libraries(HDHomeRun-QUI PRIVATE Qt5::QWindowsVistaStylePlugin)
-            target_compile_definitions(HDHomeRun-QUI PRIVATE QUI_IMPORT_VISTA_STYLE)
-        endif()
-    endif()
-endif()
-
-set_target_properties(HDHomeRun-QUI PROPERTIES
-    MACOSX_BUNDLE_BUNDLE_VERSION ${PROJECT_VERSION}
-    MACOSX_BUNDLE_SHORT_VERSION_STRING ${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR}
-    MACOSX_BUNDLE TRUE
-    WIN32_EXECUTABLE TRUE
-)
-
 include(GNUInstallDirs)
-install(TARGETS HDHomeRun-QUI
+install(TARGETS HDHomeRun-QUI QUICollector
     BUNDLE DESTINATION .
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
-
-if(QT_VERSION_MAJOR EQUAL 6)
-    qt_finalize_executable(HDHomeRun-QUI)
+# Linux desktops: menu entries and icons. KDE and GNOME on Wayland find a
+# window's icon through its .desktop file, so without these they show a
+# generic one.
+if(UNIX AND NOT APPLE)
+    foreach(app hdhomerun-qui qui-collector)
+        install(FILES icons/${app}.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
+        install(FILES icons/${app}.svg DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)
+        foreach(size 16 24 32 48 64 128 256)
+            install(FILES icons/${app}-${size}.png DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/${size}x${size}/apps
+                    RENAME ${app}.png)
+        endforeach()
+    endforeach()
 endif()
