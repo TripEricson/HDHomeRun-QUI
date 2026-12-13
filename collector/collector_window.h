@@ -36,6 +36,7 @@
 #include <QStyledItemDelegate>
 #include <QVector>
 #include <QSet>
+#include <QHash>
 
 class QComboBox;
 class QLabel;
@@ -111,6 +112,13 @@ private:
     void channel_clicked(QTableWidget *table, int row);
     void step_metering(int kind);
     void toggle_metered_selection();
+    // Right-click: tune a channel as ATSC 1.0 or 3.0 instead of searching
+    // for either ("auto"). Not saved: the stations change with the place.
+    enum Standard { STD_AUTO, STD_ATSC1, STD_ATSC3 };
+    QHash<int, int> forced_standard;
+    QString spec_for(int channel) const;
+    void show_standard(int channel);
+    void channel_menu(QTableWidget *table, const QPoint &pos);
     void stop_pressed();
     void stop_metering();
     void update_stop_button();
@@ -146,6 +154,7 @@ private:
     // Scan state
     bool scanning = false;
     static const QColor problem_pink;
+    static const QColor atsc3_green, atsc1_lavender;
     bool pat_scan = false;                  // this scan reads stream info instead of capturing
     QSet<int> pat_done;                     // ... and these channels are done
     qint64 info_started_ms = 0;             // PAT scan: when it locked

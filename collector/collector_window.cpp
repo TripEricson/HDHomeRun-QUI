@@ -28,7 +28,9 @@
 #include <QComboBox>
 #include <QDateTime>
 #include <QPainter>
+#include <QActionGroup>
 #include <QDebug>
+#include <QMenu>
 #include <QRegularExpression>
 #include <QGridLayout>
 #include <QGroupBox>
@@ -273,6 +275,8 @@ QTableWidget *CollectorWindow::make_table()
     t->horizontalHeaderItem(COL_PROGRAMS)->setToolTip("Number of programs; point at it for the list");
     ActiveRowDelegate *d = new ActiveRowDelegate(t);
     t->setItemDelegate(d);
+    t->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(t, &QTableWidget::customContextMenuRequested, this, [this, t](const QPoint &pos) { channel_menu(t, pos); });
     connect(t, &QTableWidget::cellClicked, this, [this, t](int row, int) { channel_clicked(t, row); });
     t->verticalHeader()->hide();
     t->setSelectionBehavior(QAbstractItemView::SelectRows);
@@ -312,6 +316,7 @@ void CollectorWindow::rebuild_channel_tables()
         t->item(row, COL_CHANNEL)->setText(QString::number(channels[i]));
         t->item(row, COL_STATUS)->setText("Not Scanned");
     }
+    for (int c : channels) show_standard(c);   // forced standards outlive a rebuild (a new tuner, new settings)
     // Fit the rows without scrolling where the screen allows
     for (QTableWidget *t : { left_table, right_table }) {
         int h = t->horizontalHeader()->sizeHint().height() + t->verticalHeader()->defaultSectionSize() * left_count + 2 * t->frameWidth();
@@ -522,7 +527,8 @@ void CollectorWindow::tune(const QString &spec)
         poller->with_usb_tuner([&b, &r](struct tuner *t) { r = tuner_set_channel(t, b.constData()); });
         if (r <= 0) statusBar()->showMessage(QString("Couldn't tune %1 to %2; is another program using it?").arg(e->name, spec));
     } else if (control) {
-        hdhomerun_device_set_tuner_channel(control, spec.toUtf8().constData());
+        if (hdhomerun_device_set_tuner_channel(control, spec.toUtf8().constData()) <= 0)
+            statusBar()->showMessage(QString("%1 didn't accept channel %2.").arg(e->name, spec));
     }
 }
 
@@ -792,7 +798,7 @@ void CollectorWindow::meter_channel(int channel)
     poll_timer->start();
     update_stop_button();
     set_active_channel(metering_channel);
-    tune(QString("auto:%1").arg(metering_channel));
+    tune(spec_for(metering_channel));
     channel_label->setText(QString("%1 (tuning)").arg(metering_channel));
     show_status(QString("Metering channel %1").arg(metering_channel));
     set_meters(false, 0, 0, 0);
@@ -881,7 +887,7 @@ void CollectorWindow::next_channel()
     for (int c : { COL_STRENGTH, COL_QUALITY, COL_TSID, COL_PROGRAMS }) { int r; if (QTableWidget *t = table_for(scan_channel, &r)) t->item(r, c)->setToolTip(QString()); }
     set_status_cell(scan_channel, "Tuning");
     show_status(QString("Tuning channel %1...").arg(scan_channel));
-    scan_spec = QString("auto:%1").arg(scan_channel);
+    scan_spec = spec_for(scan_channel);
     tune(scan_spec);
     tuned_at_ms = QDateTime::currentMSecsSinceEpoch();
     state = WAIT_LOCK;
@@ -1250,4 +1256,83 @@ void CollectorWindow::load_tsid_calls()
 {
     if (!tsid_calls.load()) return;
     for (const QString &p : tsid_calls.problems) qWarning().noquote() << p;
+}
+
+// ------------------------------------------------------------------ standards
+
+QString CollectorWindow::spec_for(int channel) const
+{
+    switch (forced_standard.value(channel, STD_AUTO)) {
+    case STD_ATSC1: return QString("8vsb:%1").arg(channel);
+    case STD_ATSC3: return QString("atsc3:%1").arg(channel);   // PLP 0 until the PLP list is read
+    default:        return QString("auto:%1").arg(channel);
+    }
+}
+
+// A forced standard shows on the RF Ch cell: green for ATSC 3.0, lavender
+// for ATSC 1.0; Auto leaves it plain
+const QColor CollectorWindow::atsc3_green(170, 225, 170);
+const QColor CollectorWindow::atsc1_lavender(212, 204, 240);
+
+void CollectorWindow::show_standard(int channel)
+{
+    int r;
+    QTableWidget *t = table_for(channel, &r);
+    if (!t) return;
+    QTableWidgetItem *it = t->item(r, COL_CHANNEL);
+    switch (forced_standard.value(channel, STD_AUTO)) {
+    case STD_ATSC3:
+        it->setBackground(atsc3_green);
+        it->setForeground(QColor(Qt::black));
+        it->setToolTip("Tuned as ATSC 3.0 (right-click to change)");
+        break;
+    case STD_ATSC1:
+        it->setBackground(atsc1_lavender);
+        it->setForeground(QColor(Qt::black));
+        it->setToolTip("Tuned as ATSC 1.0 (right-click to change)");
+        break;
+    default:
+        it->setData(Qt::BackgroundRole, QVariant());
+        it->setData(Qt::ForegroundRole, QVariant());
+        it->setToolTip("Tuned as ATSC 1.0 or 3.0, whichever is found (right-click to choose)");
+    }
+}
+
+// Right-click on a row: its standard. On a selected row, it applies to all
+// the selected rows. A scan uses it from the next channel it tunes.
+void CollectorWindow::channel_menu(QTableWidget *table, const QPoint &pos)
+{
+    QTableWidgetItem *at = table->itemAt(pos);
+    if (!at) return;
+    int left_count = (channels.size() + 1) / 2;
+    int i = (table == left_table) ? at->row() : left_count + at->row();
+    if (i < 0 || i >= channels.size()) return;
+    QVector<int> targets;
+    if (table->selectionModel()->isRowSelected(at->row(), QModelIndex())) targets = selected_channels();
+    if (targets.isEmpty() || !targets.contains(channels[i])) targets = { channels[i] };
+
+    int current = forced_standard.value(channels[i], STD_AUTO);
+    QMenu menu(this);
+    menu.addSection(targets.size() == 1 ? QString("Channel %1").arg(targets.first())
+                                        : QString("%1 selected channels").arg(targets.size()));
+    QActionGroup group(&menu);
+    struct { int std; const char *text; } choices[] = {
+        { STD_AUTO, "Auto (1.0 or 3.0)" }, { STD_ATSC1, "ATSC 1.0" }, { STD_ATSC3, "ATSC 3.0" } };
+    for (auto &c : choices) {
+        QAction *a = menu.addAction(c.text);
+        a->setCheckable(true);
+        a->setChecked(c.std == current);
+        a->setData(c.std);
+        group.addAction(a);
+    }
+    QAction *picked = menu.exec(table->viewport()->mapToGlobal(pos));
+    if (!picked) return;
+    int std = picked->data().toInt();
+    for (int ch : targets) {
+        if (std == STD_AUTO) forced_standard.remove(ch);
+        else forced_standard.insert(ch, std);
+        show_standard(ch);
+    }
+    // The metered channel is retuned at once to match
+    if (!scanning && metering_channel && targets.contains(metering_channel)) meter_channel(metering_channel);
 }
