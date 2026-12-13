@@ -60,9 +60,11 @@
 #define LINKTYPE_ATSC_ALP 289
 #define REC_BUF (sizeof(struct alp_raw_hdr) + 65536)
 #define ATSC1_BPS 19392658             // 8VSB payload rate, as the HDHomeRun reports it
-// "auto" tuning tries each standard for this long before switching
-#define AUTO_TRY_8VSB_MS 700
-#define AUTO_TRY_ATSC3_MS 1500
+// "auto" tuning tries each standard for this long before switching. ATSC 3.0
+// only needs long enough to decode L1-Basic, which proves the signal is ATSC
+// 3.0; the search then stops and the PLP is given as long as it takes.
+#define AUTO_TRY_8VSB_MS 1000
+#define AUTO_TRY_ATSC3_MS 2000
 
 struct cx_tuner {
     struct tuner base;                 // must be first
@@ -480,8 +482,14 @@ static int tune_hw(struct cx_tuner *ct, int delsys, unsigned hz, unsigned stream
 
 /*
  * "auto" tuning, like the HDHomeRun's: try 8VSB, then ATSC 3.0 (PLP 0), and
- * keep alternating until one locks. Called from the status and wait paths,
- * so tuning itself returns at once (the TUI's seek polls the status).
+ * keep alternating until one is found. Called from the status and wait
+ * paths, so tuning itself returns at once (the TUI's seek polls the status).
+ *
+ * Found means locked, or - for ATSC 3.0 - L1-Basic decoded (93h:10h[0]):
+ * the bootstrap and L1 are there, so the signal is ATSC 3.0 even if the PLP
+ * hasn't locked yet. Once found, the standard is kept, as the HDHomeRun
+ * does; switching away would restart the PLP's acquisition from scratch,
+ * so a station that needs longer than one window to lock never would.
  */
 static void auto_step(struct cx_tuner *ct)
 {
@@ -490,6 +498,13 @@ static void auto_step(struct cx_tuner *ct)
     if (ioctl(ct->fe, FE_READ_STATUS, &fst) == 0 && (fst & FE_HAS_LOCK)) {
         ct->auto_found = true;
         return;
+    }
+    if (ct->delsys == SYS_ATSC3) {
+        uint8_t r93[256], have[256];
+        if (read_bank93(ct->raw, r93, have) == 0 && have[0x10] && (r93[0x10] & 0x01)) {
+            ct->auto_found = true;
+            return;
+        }
     }
     long window = ct->delsys == SYS_ATSC ? AUTO_TRY_8VSB_MS : AUTO_TRY_ATSC3_MS;
     if (ms_since(&ct->attempt_at) >= window) {
@@ -522,6 +537,7 @@ static int cx_get_status(struct tuner *t, struct tuner_status *st)
             return -1;
         }
         bool locked = fst & FE_HAS_LOCK;
+        if (locked && ct->auto_mode) ct->auto_found = true;   // a lock seen here counts too
 
         // Stats from the frontend cache, refreshed by FE_READ_STATUS.
         // cxd2878: strength [0] dBm*1000, [1] relative; CNR likewise;
@@ -576,7 +592,7 @@ static int cx_get_status(struct tuner *t, struct tuner_status *st)
         else snprintf(where, sizeof(where), "%u", hz);
         if (!hz) {
             snprintf(s->channel, sizeof(s->channel), "none");
-        } else if (atsc1 || (ct->auto_mode && !locked)) {
+        } else if (atsc1 || (ct->auto_mode && !ct->auto_found)) {   // 8VSB, or still searching
             snprintf(s->channel, sizeof(s->channel), "%s:%s", ct->auto_mode ? "auto" : "8vsb", where);
             if (atsc1 && locked) s->bps = ATSC1_BPS;
         } else if (locked) {
@@ -814,6 +830,7 @@ static struct tuner_capture *cx_capture_start(struct tuner *t, enum tuner_captur
             return NULL;
         }
         memset(ct->cc, 0xFF, sizeof(ct->cc));
+        if (ct->auto_mode) ct->auto_found = true;   // never switch standard mid-capture
         if (debug_url && debug_len) snprintf(debug_url, debug_len, "%s (all PIDs)", path);
         clock_gettime(CLOCK_MONOTONIC, &c->start);
         return &c->base;
@@ -827,6 +844,7 @@ static struct tuner_capture *cx_capture_start(struct tuner *t, enum tuner_captur
         return NULL;
     }
     if (debug_url && debug_len) snprintf(debug_url, debug_len, "%s, %d s", path, duration_s);
+    if (ct->auto_mode) ct->auto_found = true;   // never switch standard mid-capture
     set_transfer_size(ct, c->fd);      // before the first read starts the stream
     c->duration_s = duration_s;
     clock_gettime(CLOCK_MONOTONIC, &c->start);
