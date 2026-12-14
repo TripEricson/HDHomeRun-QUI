@@ -60,3 +60,5 @@ libhdhomerun/
 *.dbg
 rf*.ts
 rf*.txt
+*.patch
+*.zip
